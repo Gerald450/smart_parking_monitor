@@ -54,6 +54,32 @@ const liveStage = document.getElementById("live-stage");
 const RING_LENGTH = 2 * Math.PI * 40;
 const POLL_MS = 2000;
 const KNOWN_STATUSES = new Set(["AVAILABLE", "OCCUPIED", "UNKNOWN"]);
+const LAYOUT_STORAGE_KEY = "parkline-lot-layout";
+
+function selectedLotLayout() {
+  const chosen = document.querySelector('input[name="lot-layout"]:checked');
+  return chosen && chosen.value === "angled" ? "angled" : "straight";
+}
+
+function setLotLayout(layout) {
+  const value = layout === "angled" ? "angled" : "straight";
+  const radio = document.querySelector(`input[name="lot-layout"][value="${value}"]`);
+  if (radio) radio.checked = true;
+  try {
+    window.localStorage.setItem(LAYOUT_STORAGE_KEY, value);
+  } catch (error) {
+    // Ignore storage failures in private browsing.
+  }
+  return value;
+}
+
+function storedLotLayout() {
+  try {
+    return window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+  } catch (error) {
+    return null;
+  }
+}
 
 const STEP_COPY = [
   {
@@ -786,16 +812,19 @@ async function detectStalls(kind) {
     setDetectBusy(true);
     show("setup");
     setStep(0);
+    const layout = selectedLotLayout();
     setupHelp.textContent = usingAi
-      ? "Asking Groq to mark painted stalls…"
-      : "Scanning the lot photo for painted stalls…";
+      ? `Asking Groq to mark painted stalls on this ${layout} lot…`
+      : `Scanning this ${layout} lot for painted stalls…`;
 
     const payload = await fetchJSON(usingAi ? "/api/ai-detect" : "/api/autodetect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: usingAi
-        ? JSON.stringify({ api_key: groqKeyInput.value.trim() })
-        : "{}",
+      body: JSON.stringify(
+        usingAi
+          ? { api_key: groqKeyInput.value.trim(), layout }
+          : { layout }
+      ),
     });
 
     previewSpaces = payload.spaces;
@@ -1184,6 +1213,7 @@ async function useSelectedInput(event) {
         replay: replayToggle.checked,
         edge_threshold: Number(edgeThresholdInput.value),
         stable_frames: Number(stableFramesInput.value),
+        layout: selectedLotLayout(),
       }),
     });
     applyStateToForm(state);
@@ -1221,6 +1251,7 @@ function applyStateToForm(state) {
   if (state.stable_frames != null) stableFramesInput.value = state.stable_frames;
   inputError.textContent = state.error || "";
   if (state.has_ai_key) markSavedApiKey(true);
+  if (state.lot_layout) setLotLayout(state.lot_layout);
 }
 
 function fillInputList(inputs) {
@@ -1303,6 +1334,9 @@ resetBtn.addEventListener("click", resetLot);
 stopBtn.addEventListener("click", stopVideo);
 changeInputBtn.addEventListener("click", showInputSetup);
 inputForm.addEventListener("submit", useSelectedInput);
+document.querySelectorAll('input[name="lot-layout"]').forEach((input) => {
+  input.addEventListener("change", () => setLotLayout(input.value));
+});
 
 document.addEventListener("keydown", (event) => {
   if (event.target.matches("input, textarea, select")) return;

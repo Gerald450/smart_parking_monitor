@@ -200,9 +200,19 @@ def current_state():
             "has_status": os.path.exists(config.STATUS_PATH),
             "has_frame": os.path.exists(config.FRAME_PATH),
             "has_ai_key": has_api_key(),
+            "lot_layout": config.load_settings().get("lot_layout")
+            or config.DEFAULT_LOT_LAYOUT,
         }
     )
     return data
+
+
+def persist_lot_layout(value):
+    layout = config.normalize_lot_layout(value)
+    settings = config.load_settings()
+    settings["lot_layout"] = layout
+    config.save_settings(settings)
+    return layout
 
 
 def _publish_input_error(message, source_type):
@@ -252,12 +262,15 @@ def apply_input(
     edge_threshold=None,
     stable_frames=None,
     start_processing=True,
+    layout=None,
 ):
     settings = config.load_settings()
     if edge_threshold is None:
         edge_threshold = settings["edge_threshold"]
     if stable_frames is None:
         stable_frames = settings["stable_frames"]
+    if layout is not None:
+        persist_lot_layout(layout)
 
     threshold, frames = _check_numbers(edge_threshold, stable_frames)
     replay = bool(replay)
@@ -627,6 +640,7 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     replay=bool(body.get("replay", False)),
                     edge_threshold=body.get("edge_threshold", session.edge_threshold),
                     stable_frames=body.get("stable_frames", session.stable_frames),
+                    layout=body.get("layout"),
                 )
                 self._send_json(state)
                 return
@@ -639,9 +653,10 @@ class ParklineHandler(BaseHTTPRequestHandler):
                 frame = cv2.imread(config.FRAME_PATH)
                 if frame is None or frame.size == 0:
                     raise ValueError("Choose an image or video before detecting stalls.")
+                layout = persist_lot_layout(body.get("layout"))
                 height, width = frame.shape[:2]
                 spaces = []
-                for index, rect in enumerate(auto_detect_spaces(frame), start=1):
+                for index, rect in enumerate(auto_detect_spaces(frame, layout=layout), start=1):
                     spaces.append(space_from_raw(_fit_rect(rect, width, height), index))
                 self._send_json(
                     {
@@ -649,6 +664,7 @@ class ParklineHandler(BaseHTTPRequestHandler):
                         "count": len(spaces),
                         "reference_width": width,
                         "reference_height": height,
+                        "lot_layout": layout,
                     }
                 )
                 return
@@ -662,8 +678,11 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     settings = config.load_settings()
                     settings["groq_api_key"] = explicit_key.strip()
                     config.save_settings(settings)
+                layout = persist_lot_layout(body.get("layout"))
                 height, width = frame.shape[:2]
-                spaces = detect_spaces_with_ai(frame, api_key=explicit_key)
+                spaces = detect_spaces_with_ai(
+                    frame, api_key=explicit_key, layout=layout
+                )
                 self._send_json(
                     {
                         "spaces": spaces,
@@ -671,6 +690,7 @@ class ParklineHandler(BaseHTTPRequestHandler):
                         "reference_width": width,
                         "reference_height": height,
                         "has_ai_key": has_api_key(),
+                        "lot_layout": layout,
                     }
                 )
                 return

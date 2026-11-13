@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Public+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=13" />
+    <link rel="stylesheet" href="/styles.css?v=14" />
   </head>
   <body>
     <div class="page-glow" aria-hidden="true"></div>
@@ -38,7 +38,7 @@
           <h1 id="setup-title">Mark each parking row</h1>
           <p id="setup-help" class="lede">
             Click the four painted corners of a parking row, then enter how many
-            spaces are in that row. Follow the stall lines, even if they are angled.
+            spaces are in that row. Choose straight or angled so detect matches the paint.
           </p>
           <ol class="steps" id="setup-steps">
             <li class="is-active">Rows</li>
@@ -60,6 +60,23 @@
               <input id="replay-toggle" type="checkbox" />
               Loop the video
             </label>
+            <fieldset class="layout-choice">
+              <legend class="field">Lot layout</legend>
+              <label class="choice">
+                <input type="radio" name="lot-layout" value="straight" checked />
+                <span>
+                  <strong>Straight</strong>
+                  Overhead camera, rectangular stalls
+                </span>
+              </label>
+              <label class="choice">
+                <input type="radio" name="lot-layout" value="angled" />
+                <span>
+                  <strong>Angled</strong>
+                  Side camera, parallelogram stalls
+                </span>
+              </label>
+            </fieldset>
             <details class="advanced">
               <summary>Detection settings</summary>
               <div class="field-row">
@@ -209,6 +226,6 @@
       </section>
     </main>
 
-    <script src="/app.js?v=13"></script>
+    <script src="/app.js?v=14"></script>
   </body>
 </html>
