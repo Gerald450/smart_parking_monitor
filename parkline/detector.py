@@ -1,4 +1,4 @@
-import json
+import math
 import os
 import time
 from datetime import datetime
@@ -6,200 +6,527 @@ from datetime import datetime
 import cv2
 import numpy as np
 
-from parkline.config import (
-    FRAME_PATH,
-    LIVE_PATH,
-    SPACES_PATH,
-    STATUS_PATH,
-    VIDEO_PATH,
-    ensure_runtime_dir,
+from parkline import config
+from parkline.files import save_image_safely
+from parkline.spaces import (
+    current_spaces_revision,
+    ensure_reference_dimensions,
+    load_latest_space_document,
+    load_space_document,
+    quad_from_rect,
+    save_space_document,
+    scale_spaces,
+    spaces_file_signature,
+    split_rows_into_spaces,
 )
 
-EDGE_THRESHOLD = 0.080
+EDGE_THRESHOLD = config.DEFAULT_EDGE_THRESHOLD
 UPDATE_EVERY_N_FRAMES = 10
-MAX_READ_FAILURES = 5
+
+AVAILABLE = "AVAILABLE"
+OCCUPIED = "OCCUPIED"
+UNKNOWN = "UNKNOWN"
+
+STATUS_COLORS = {
+    AVAILABLE: (0, 255, 0),
+    OCCUPIED: (0, 0, 255),
+    UNKNOWN: (160, 160, 160),
+}
 
 
-def save_json_safely(data, path):
-    ensure_runtime_dir()
-    temporary_path = path + ".tmp"
+class StatusSmoother:
+    """Hold a video status until the same raw prediction repeats."""
 
-    with open(temporary_path, "w") as file:
-        json.dump(data, file, indent=2)
+    def __init__(self, required):
+        self.required = max(1, int(required))
+        self._streak = {}
+        self._stable = {}
 
-    os.replace(temporary_path, path)
+    def reset(self):
+        self._streak.clear()
+        self._stable.clear()
 
-
-def save_image_safely(image, path):
-    ensure_runtime_dir()
-    root, extension = os.path.splitext(path)
-    temporary_path = root + ".tmp" + extension
-
-    if extension.lower() in {".jpg", ".jpeg"}:
-        wrote = cv2.imwrite(temporary_path, image, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-    else:
-        wrote = cv2.imwrite(temporary_path, image)
-
-    if not wrote:
-        if os.path.exists(temporary_path):
-            os.remove(temporary_path)
-        return False
-
-    os.replace(temporary_path, path)
-    return True
+    def update(self, space_id, raw_status):
+        previous, count = self._streak.get(space_id, (None, 0))
+        count = count + 1 if previous == raw_status else 1
+        self._streak[space_id] = (raw_status, count)
+        if count >= self.required:
+            self._stable[space_id] = raw_status
+        return self._stable.get(space_id, UNKNOWN)
 
 
-def load_spaces():
-    if not os.path.exists(SPACES_PATH):
-        return None
-
-    with open(SPACES_PATH, "r") as file:
-        spaces = json.load(file)
-
-    if not isinstance(spaces, list) or not spaces:
-        return None
-
-    cleaned = []
-
-    for space in spaces:
-        if not isinstance(space, (list, tuple)) or len(space) != 4:
-            continue
-
-        cleaned.append([int(value) for value in space])
-
-    return cleaned or None
+def close_opencv_windows():
+    try:
+        cv2.destroyAllWindows()
+    except Exception:
+        pass
 
 
-def save_spaces(spaces):
-    save_json_safely(spaces, SPACES_PATH)
+ANGLED_LOT_MESSAGE = (
+    "Auto-detect could not read this angled lot. "
+    "Draw a box around each parking row instead."
+)
 
-
-def split_rows_into_spaces(reference, selected_rows):
-    _, _, reference_width, reference_height = [int(value) for value in reference]
-
-    if reference_width <= 0 or reference_height <= 0:
-        raise ValueError("No reference space was selected.")
-
-    spaces = []
-
-    for row_number, row in enumerate(selected_rows, start=1):
-        row_x, row_y, row_width, row_height = [int(value) for value in row]
-
-        if row_width <= 0 or row_height <= 0:
-            continue
-
-        is_horizontal = row_width >= row_height
-
-        if is_horizontal:
-            number_of_spaces = max(1, round(row_width / reference_width))
-            calculated_width = row_width / number_of_spaces
-
-            for index in range(number_of_spaces):
-                x1 = round(row_x + index * calculated_width)
-                x2 = round(row_x + (index + 1) * calculated_width)
-                spaces.append([x1, row_y, x2 - x1, row_height])
-        else:
-            number_of_spaces = max(1, round(row_height / reference_height))
-            calculated_height = row_height / number_of_spaces
-
-            for index in range(number_of_spaces):
-                y1 = round(row_y + index * calculated_height)
-                y2 = round(row_y + (index + 1) * calculated_height)
-                spaces.append([row_x, y1, row_width, y2 - y1])
-
-        print(f"Row {row_number}: generated {number_of_spaces} parking spaces")
-
-    if not spaces:
-        raise ValueError("No parking spaces were generated.")
-
-    return spaces
+MIN_STALL_WIDTH = 45
+MAX_STALL_WIDTH = 220
+MIN_STALL_HEIGHT = 28
+MAX_STALL_HEIGHT = 130
 
 
 def auto_detect_spaces(frame):
+    paint = _raw_paint_mask(frame)
+    angle = _dominant_horizontal_paint_angle(paint)
+    scored = []
+    last_error = None
+
+    # Overhead lots have faint/occluded dividers, so recover columns from
+    # parking blocks instead of requiring every paint line to be visible.
+    if abs(angle) < 10:
+        try:
+            scored.append(_finalize_spaces(_overhead_block_spaces(frame)))
+        except ValueError as error:
+            last_error = error
+
+    attempts = [(frame, None)]
+    if abs(angle) >= 8:
+        rotated, matrix = _rotate_image(frame, angle)
+        attempts.insert(0, (rotated, matrix))
+
     height, width = frame.shape[:2]
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    for working, matrix in attempts:
+        try:
+            candidates = _grid_spaces_from_paint(working, _line_paint_mask(working))
+        except ValueError as error:
+            last_error = error
+            continue
+        if matrix is not None:
+            projected = [_project_box(box, matrix, width, height) for box in candidates]
+            candidates = [box for box in projected if box is not None]
+        try:
+            scored.append(_finalize_spaces(candidates))
+        except ValueError as error:
+            last_error = error
 
-    white_paint = (
-        (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 170)
-    ).astype(np.uint8) * 255
-    highpass = cv2.subtract(gray, cv2.GaussianBlur(gray, (21, 21), 0))
-    _, highpass = cv2.threshold(highpass, 16, 255, cv2.THRESH_BINARY)
-    paint = cv2.bitwise_and(white_paint, highpass)
-    horizontal_paint = cv2.morphologyEx(
-        paint,
-        cv2.MORPH_OPEN,
-        cv2.getStructuringElement(cv2.MORPH_RECT, (17, 1)),
-    )
-
-    top = int(height * 0.08)
-    bottom = int(height * 0.94)
-    row_profile = horizontal_paint[top:bottom, :].sum(axis=1) / 255.0
-    stall_rows = [
-        top + peak
-        for peak in _profile_peaks(
-            row_profile,
-            max(12, row_profile.max() * 0.2),
-            30,
+    best = max(scored, key=len, default=[])
+    if len(best) < 6 or _boxes_overlap_too_much(best):
+        if abs(angle) >= 10:
+            raise ValueError(ANGLED_LOT_MESSAGE)
+        if last_error is not None and not best:
+            raise last_error
+        raise ValueError(
+            "Auto-detect found too few stalls. Draw them manually instead."
         )
-    ]
+    return best
 
-    if len(stall_rows) < 3:
-        raise ValueError("Could not find painted stall rows in this lot photo.")
 
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 40, 120)
-    column_profile = edges[
-        int(height * 0.12) : int(height * 0.88), :
-    ].sum(axis=0).astype(np.float32)
-    column_profile = np.convolve(
-        column_profile,
-        np.ones(17) / 17.0,
-        mode="same",
-    )
-
-    islands = _high_bands(
-        column_profile,
-        np.percentile(column_profile, 36),
-        70,
-    )
-
-    columns = []
-    for start, end in islands:
-        span = end - start
-        if span >= 155:
-            columns.extend(_split_band(column_profile, start, end))
-        elif span >= 70:
-            columns.append((start, end))
-
-    if len(columns) < 2:
-        raise ValueError("Could not find parking columns in this lot photo.")
-
-    spaces = []
-
-    for x1, x2 in columns:
-        x1 += 2
-        x2 -= 2
-
-        for y1, y2 in zip(stall_rows, stall_rows[1:]):
-            box_width = x2 - x1
-            box_height = y2 - y1
-
-            if box_width < 55 or box_width > 170:
-                continue
-            if box_height < 32 or box_height > 85:
-                continue
-            if _looks_like_curb(frame[y1:y2, x1:x2]):
-                continue
-
-            spaces.append([int(x1), int(y1), int(box_width), int(box_height)])
-
+def _finalize_spaces(candidates):
+    spaces = _keep_typical_stalls(_nms_boxes(candidates))
     if len(spaces) < 6:
         raise ValueError(
             "Auto-detect found too few stalls. Draw them manually instead."
         )
-
     return spaces
+
+
+def _overhead_block_spaces(frame):
+    height, width = frame.shape[:2]
+    top = int(height * 0.06)
+    bottom = int(height * 0.94)
+    left = int(width * 0.04)
+    right = int(width * 0.96)
+
+    raw = _raw_paint_mask(frame)
+    paint = _line_paint_mask(frame)
+    horizontal = cv2.morphologyEx(
+        raw,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (17, 1)),
+    )
+    vertical = cv2.morphologyEx(
+        paint,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, 21)),
+    )
+
+    row_profile = horizontal[top:bottom, left:right].sum(axis=1) / 255.0
+    stall_rows = [
+        top + peak
+        for peak in _profile_peaks(
+            row_profile,
+            max(10, row_profile.max() * 0.18),
+            24,
+        )
+    ]
+    if len(stall_rows) < 3:
+        raise ValueError("Could not find painted stall rows in this lot photo.")
+
+    column_profile = vertical[top:bottom, left:right].sum(axis=0) / 255.0
+    if column_profile.max() < 8:
+        column_profile = paint[top:bottom, left:right].sum(axis=0) / 255.0
+    paint_columns = [
+        left + peak
+        for peak in _profile_peaks(
+            column_profile,
+            max(8, column_profile.max() * 0.18),
+            36,
+        )
+    ]
+    typical = _typical_stall_width(paint_columns)
+    columns = []
+    for block_x1, block_x2 in _parking_blocks(frame, typical):
+        columns.extend(
+            _grid_columns_for_block(block_x1, block_x2, paint_columns, typical, width)
+        )
+    if len(columns) < 2:
+        raise ValueError("Could not find parking columns in this lot photo.")
+
+    candidates = []
+    for x1, x2 in columns:
+        x1 = max(0, x1 + 2)
+        x2 = min(width, x2 - 2)
+        for y1, y2 in _stall_row_pairs(stall_rows):
+            box_width = x2 - x1
+            box_height = y2 - y1
+            if box_width < MIN_STALL_WIDTH or box_width > 170:
+                continue
+            if box_height < MIN_STALL_HEIGHT or box_height > MAX_STALL_HEIGHT:
+                continue
+            crop = frame[y1:y2, x1:x2]
+            if _looks_like_background(crop):
+                continue
+            candidates.append([int(x1), int(y1), int(box_width), int(box_height)])
+    return candidates
+
+
+def _typical_stall_width(peaks):
+    gaps = [
+        right - left
+        for left, right in zip(peaks, peaks[1:])
+        if MIN_STALL_WIDTH <= right - left <= 170
+    ]
+    if not gaps:
+        return 70.0
+    return float(np.median(np.array(gaps, dtype=np.float32)))
+
+
+def _parking_blocks(frame, typical_width):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 40, 120)
+    height = gray.shape[0]
+    profile = edges[int(height * 0.12) : int(height * 0.88), :].sum(axis=0)
+    profile = np.convolve(profile.astype(np.float32), np.ones(17) / 17.0, mode="same")
+    bands = _high_bands(
+        profile,
+        np.percentile(profile, 36),
+        max(70, int(typical_width * 0.9)),
+    )
+    return _merge_close_bands(bands, int(typical_width * 0.45))
+
+
+def _high_bands(profile, minimum, min_width, low=0.65):
+    bands = []
+    index = 0
+    length = len(profile)
+    while index < length:
+        if profile[index] >= minimum:
+            end = index
+            while end < length and profile[end] >= minimum * low:
+                end += 1
+            if end - index >= min_width:
+                bands.append((index, end))
+            index = end
+        else:
+            index += 1
+    return bands
+
+
+def _merge_close_bands(bands, max_gap):
+    if not bands:
+        return []
+    merged = [list(bands[0])]
+    for start, end in bands[1:]:
+        if start - merged[-1][1] <= max_gap:
+            merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _grid_columns_for_block(block_x1, block_x2, seeds, typical, frame_width):
+    span = block_x2 - block_x1
+    count = max(1, int(round(span / typical)))
+    while count > 1 and span / count < MIN_STALL_WIDTH:
+        count -= 1
+    while span / count > 170:
+        count += 1
+
+    width = float(typical)
+    usable = [
+        seed
+        for seed in seeds
+        if block_x1 - width * 0.5 <= seed <= block_x2 + width * 0.5
+    ]
+    origins = {float(block_x1)}
+    for seed in usable:
+        for index in range(count + 1):
+            origins.add(float(seed - index * width))
+
+    best = None
+    best_score = -1e18
+    for origin in origins:
+        lines = [origin + index * width for index in range(count + 1)]
+        if lines[0] > block_x2 - width * 0.5 or lines[-1] < block_x1 + width * 0.5:
+            continue
+        if lines[0] < -10 or lines[-1] > frame_width + 10:
+            continue
+        cover = min(lines[-1], block_x2) - max(lines[0], block_x1)
+        snap = 0.0
+        for seed in usable:
+            distance = min(abs(seed - line) for line in lines)
+            snap += 1.0 if distance <= width * 0.22 else -0.25
+        left_overflow = max(0.0, block_x1 - lines[0])
+        right_overflow = max(0.0, lines[-1] - block_x2)
+        score = (
+            snap * 3.0
+            + cover / width
+            - 1.2 * left_overflow / width
+            - 0.45 * right_overflow / width
+        )
+        if lines[0] < block_x1 - 8:
+            score -= 2.0
+        if score > best_score:
+            best_score = score
+            best = [
+                (int(round(lines[index])), int(round(lines[index + 1])))
+                for index in range(count)
+            ]
+    if not best:
+        return [(block_x1, block_x2)]
+
+    kept = []
+    for x1, x2 in best:
+        overlap = min(x2, block_x2) - max(x1, block_x1)
+        if overlap < width * 0.5:
+            continue
+        if x2 - x1 < MIN_STALL_WIDTH or x2 - x1 > 170:
+            continue
+        kept.append((x1, x2))
+    return kept or best
+
+
+def _paint_color_mask(frame):
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    white = (saturation < 50) & (value > 155)
+    yellow = (hue >= 15) & (hue <= 40) & (saturation >= 60) & (value >= 80)
+    return np.where(white | yellow, 255, 0).astype(np.uint8)
+
+
+def _raw_paint_mask(frame):
+    color = _paint_color_mask(frame)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    highpass = cv2.subtract(gray, cv2.GaussianBlur(gray, (21, 21), 0))
+    _, highpass = cv2.threshold(highpass, 14, 255, cv2.THRESH_BINARY)
+    paint = cv2.bitwise_and(color, highpass)
+    return cv2.morphologyEx(
+        paint,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+    )
+
+
+def _line_paint_mask(frame):
+    paint = _raw_paint_mask(frame)
+    horizontal = cv2.morphologyEx(
+        paint,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (21, 1)),
+    )
+    vertical = cv2.morphologyEx(
+        paint,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, 21)),
+    )
+    return cv2.bitwise_or(horizontal, vertical)
+
+
+def _dominant_horizontal_paint_angle(paint):
+    lines = cv2.HoughLinesP(
+        paint,
+        1,
+        np.pi / 180,
+        threshold=36,
+        minLineLength=36,
+        maxLineGap=14,
+    )
+    if lines is None or len(lines) == 0:
+        return 0.0
+
+    weighted = []
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        angle = np.degrees(np.arctan2(y2 - y1, x2 - x1))
+        while angle > 90:
+            angle -= 180
+        while angle < -90:
+            angle += 180
+        if abs(angle) <= 45:
+            weighted.append((angle, length))
+
+    if not weighted:
+        return 0.0
+
+    total = sum(weight for _angle, weight in weighted)
+    if total <= 0:
+        return 0.0
+    return float(sum(angle * weight for angle, weight in weighted) / total)
+
+
+def _rotate_image(frame, angle):
+    if abs(angle) < 8:
+        return frame, None
+
+    height, width = frame.shape[:2]
+    center = (width / 2.0, height / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    cosine = abs(matrix[0, 0])
+    sine = abs(matrix[0, 1])
+    new_width = int(height * sine + width * cosine)
+    new_height = int(height * cosine + width * sine)
+    matrix[0, 2] += new_width / 2.0 - center[0]
+    matrix[1, 2] += new_height / 2.0 - center[1]
+    rotated = cv2.warpAffine(
+        frame,
+        matrix,
+        (new_width, new_height),
+        flags=cv2.INTER_LINEAR,
+        borderValue=(40, 40, 40),
+    )
+    return rotated, matrix
+
+
+def _project_box(box, matrix, width, height):
+    x, y, box_width, box_height = box
+    corners = np.float32(
+        [
+            [x, y],
+            [x + box_width, y],
+            [x + box_width, y + box_height],
+            [x, y + box_height],
+        ]
+    )
+    inverse = cv2.invertAffineTransform(matrix)
+    mapped = cv2.transform(corners.reshape(1, -1, 2), inverse)[0]
+    x1 = int(np.clip(np.floor(mapped[:, 0].min()), 0, width - 1))
+    y1 = int(np.clip(np.floor(mapped[:, 1].min()), 0, height - 1))
+    x2 = int(np.clip(np.ceil(mapped[:, 0].max()), 1, width))
+    y2 = int(np.clip(np.ceil(mapped[:, 1].max()), 1, height))
+    projected_width = x2 - x1
+    projected_height = y2 - y1
+    if projected_width < 24 or projected_height < 20:
+        return None
+    if projected_width > width * 0.45 or projected_height > height * 0.45:
+        return None
+    return [x1, y1, projected_width, projected_height]
+
+
+def _grid_spaces_from_paint(frame, paint):
+    height, width = frame.shape[:2]
+    top = int(height * 0.06)
+    bottom = int(height * 0.94)
+    left = int(width * 0.04)
+    right = int(width * 0.96)
+
+    horizontal = cv2.morphologyEx(
+        paint,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (21, 1)),
+    )
+    vertical = cv2.morphologyEx(
+        paint,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (1, 21)),
+    )
+
+    row_profile = horizontal[top:bottom, left:right].sum(axis=1) / 255.0
+    stall_rows = [
+        top + peak
+        for peak in _profile_peaks(
+            row_profile,
+            max(10, row_profile.max() * 0.18),
+            24,
+        )
+    ]
+    if len(stall_rows) < 3:
+        raise ValueError("Could not find painted stall rows in this lot photo.")
+
+    column_profile = vertical[top:bottom, left:right].sum(axis=0) / 255.0
+    if column_profile.max() < 8:
+        column_profile = paint[top:bottom, left:right].sum(axis=0) / 255.0
+    paint_columns = [
+        left + peak
+        for peak in _profile_peaks(
+            column_profile,
+            max(8, column_profile.max() * 0.18),
+            36,
+        )
+    ]
+    if len(paint_columns) < 3:
+        raise ValueError("Could not find parking columns in this lot photo.")
+
+    columns = list(zip(paint_columns, paint_columns[1:]))
+
+    candidates = []
+    for x1, x2 in columns:
+        x1 += 2
+        x2 -= 2
+        for y1, y2 in _stall_row_pairs(stall_rows):
+            box_width = x2 - x1
+            box_height = y2 - y1
+            if box_width < MIN_STALL_WIDTH or box_width > MAX_STALL_WIDTH:
+                continue
+            if box_height < MIN_STALL_HEIGHT or box_height > MAX_STALL_HEIGHT:
+                continue
+            crop = frame[y1:y2, x1:x2]
+            if _looks_like_non_stall(crop):
+                continue
+            candidates.append([int(x1), int(y1), int(box_width), int(box_height)])
+    return candidates
+
+
+def _iou(first, second):
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    overlap = max(0, x2 - x1) * max(0, y2 - y1)
+    union = aw * ah + bw * bh - overlap
+    return overlap / union if union else 0.0
+
+
+def _nms_boxes(boxes, threshold=0.45):
+    remaining = sorted(boxes, key=lambda box: box[2] * box[3], reverse=True)
+    kept = []
+    while remaining:
+        current = remaining.pop(0)
+        kept.append(current)
+        remaining = [box for box in remaining if _iou(current, box) < threshold]
+    return kept
+
+
+def _boxes_overlap_too_much(boxes):
+    if len(boxes) < 3:
+        return False
+    overlaps = 0
+    for index, first in enumerate(boxes):
+        for second in boxes[index + 1 :]:
+            if _iou(first, second) > 0.25:
+                overlaps += 1
+    return overlaps >= max(3, len(boxes) * 0.25)
 
 
 def _profile_peaks(profile, minimum, separation):
@@ -227,55 +554,86 @@ def _profile_peaks(profile, minimum, separation):
     return found
 
 
-def _high_bands(profile, threshold, min_width):
-    bands = []
-    index = 0
-    length = len(profile)
-    floor = threshold * 0.72
+def _stall_row_pairs(stall_rows):
+    """Keep stall-height gaps and skip the wider driving aisle between rows."""
+    if len(stall_rows) < 2:
+        return []
 
-    while index < length:
-        if profile[index] > threshold:
-            end = index
-            while end < length and profile[end] > floor:
-                end += 1
+    gaps = [stall_rows[index + 1] - stall_rows[index] for index in range(len(stall_rows) - 1)]
+    stall_gaps = [
+        gap for gap in gaps if MIN_STALL_HEIGHT <= gap <= MAX_STALL_HEIGHT
+    ]
+    if not stall_gaps:
+        return []
 
-            if end - index >= min_width:
-                bands.append((index, end))
+    typical = float(np.median(np.array(stall_gaps, dtype=np.float32)))
+    allowed = max(14.0, typical * 0.4)
+    pairs = []
+    for y1, y2, gap in zip(stall_rows, stall_rows[1:], gaps):
+        if abs(gap - typical) <= allowed:
+            pairs.append((y1, y2))
+    return pairs
 
-            index = end
-        else:
-            index += 1
 
-    return bands
+def _keep_typical_stalls(candidates):
+    if len(candidates) < 3:
+        return candidates
 
+    widths = np.array([box[2] for box in candidates], dtype=np.float32)
+    heights = np.array([box[3] for box in candidates], dtype=np.float32)
+    median_width = float(np.median(widths))
+    median_height = float(np.median(heights))
+    kept = []
 
-def _split_band(profile, start, end):
-    valleys = []
-
-    for x in range(start + 28, end - 28):
-        if not (profile[x] <= profile[x - 1] and profile[x] <= profile[x + 1]):
+    for box in candidates:
+        width, height = box[2], box[3]
+        if abs(width - median_width) > max(18.0, median_width * 0.35):
             continue
-
-        prominence = (
-            min(profile[start:x].max(), profile[x:end].max()) - profile[x]
-        )
-
-        if prominence < profile[start:end].max() * 0.12:
+        if abs(height - median_height) > max(12.0, median_height * 0.35):
             continue
+        kept.append(box)
 
-        if not valleys or x - valleys[-1] >= 55:
-            valleys.append(x)
-        elif profile[x] < profile[valleys[-1]]:
-            valleys[-1] = x
+    return kept or candidates
 
-    cuts = [start] + valleys + [end]
-    columns = []
 
-    for left, right in zip(cuts, cuts[1:]):
-        if right - left >= 70:
-            columns.append((left, right))
+def _has_stall_paint(crop):
+    if crop.size == 0 or crop.shape[0] < 8 or crop.shape[1] < 8:
+        return False
 
-    return columns or [(start, end)]
+    color = _paint_color_mask(crop) > 0
+    band_h = max(3, crop.shape[0] // 8)
+    band_w = max(3, crop.shape[1] // 8)
+    border = np.zeros(color.shape, dtype=bool)
+    border[:band_h, :] = True
+    border[-band_h:, :] = True
+    border[:, :band_w] = True
+    border[:, -band_w:] = True
+    interior = ~border
+    border_frac = color[border].mean() if np.any(border) else 0
+    interior_frac = color[interior].mean() if np.any(interior) else 0
+    return border_frac > 0.04 and interior_frac < 0.28
+
+
+def _looks_like_vegetation(crop):
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    green = (hue >= 35) & (hue <= 85) & (saturation >= 40) & (value >= 40)
+    return green.mean() > 0.28
+
+
+def _looks_like_sky_or_wall(crop):
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    blue_sky = (hue >= 90) & (hue <= 130) & (value >= 140) & (saturation >= 30)
+    if blue_sky.mean() > 0.35:
+        return True
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return gray.mean() > 170 and gray.std() < 18
 
 
 def _looks_like_curb(crop):
@@ -288,38 +646,58 @@ def _looks_like_curb(crop):
     return gray.mean() > 135 and edge_ratio < 0.045
 
 
+def _looks_like_background(crop):
+    if crop.size == 0:
+        return True
+    if _looks_like_curb(crop):
+        return True
+    if _looks_like_vegetation(crop):
+        return True
+    if _looks_like_sky_or_wall(crop):
+        return True
+    return False
+
+
+def _looks_like_non_stall(crop):
+    if crop.size == 0:
+        return True
+    if not _has_stall_paint(crop):
+        return True
+    return _looks_like_background(crop)
+
+
 def generate_spaces_from_rows(frame):
-    print("Select one complete parking space.")
-    print("Press ENTER when finished.")
-
-    reference = cv2.selectROI(
-        "Select One Reference Space", frame, showCrosshair=True, fromCenter=False
-    )
-
-    cv2.destroyWindow("Select One Reference Space")
-
-    print("Select one large rectangle around each parking row.")
-    print("Press ENTER after selecting each row.")
-    print("Press ESC when all rows are selected.")
+    print("Draw one rectangle around each parking row, excluding the driving aisle.")
+    print("Press ENTER after each row. Press ESC when all rows are selected.")
 
     selected_rows = cv2.selectROIs(
         "Select Parking Rows", frame, showCrosshair=True, fromCenter=False
     )
-
     cv2.destroyWindow("Select Parking Rows")
 
-    return split_rows_into_spaces(reference, selected_rows)
+    rows = [[int(value) for value in row] for row in selected_rows]
+    if not rows:
+        raise ValueError("No parking rows were selected.")
+
+    counts = []
+    for index in range(len(rows)):
+        entered = input(f"How many spaces are in row {index + 1}? ")
+        counts.append(int(entered))
+
+    height, width = frame.shape[:2]
+    return split_rows_into_spaces(rows, counts, width, height)
 
 
 def preview_spaces(frame, spaces):
     preview = frame.copy()
 
-    for index, (x, y, width, height) in enumerate(spaces, start=1):
-        cv2.rectangle(preview, (x, y), (x + width, y + height), (0, 255, 0), 2)
+    for space in spaces:
+        points = np.array(_space_quad(space), dtype=np.int32)
+        cv2.polylines(preview, [points], True, (0, 255, 0), 2)
         cv2.putText(
             preview,
-            str(index),
-            (x + 5, y + 20),
+            str(space["id"]),
+            (int(points[0][0]) + 5, int(points[0][1]) + 20),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             (0, 255, 0),
@@ -327,223 +705,522 @@ def preview_spaces(frame, spaces):
         )
 
     cv2.imshow("Generated Parking Spaces", preview)
-
     print(f"Generated {len(spaces)} total parking spaces.")
     print("Press S to save, or press any other key to cancel.")
 
     key = cv2.waitKey(0) & 0xFF
     cv2.destroyWindow("Generated Parking Spaces")
-
     return key in (ord("s"), ord("S"))
 
 
-def extract_first_frame(output_path=FRAME_PATH):
-    video = cv2.VideoCapture(VIDEO_PATH)
-
-    if not video.isOpened():
-        raise FileNotFoundError(f"Could not open video: {VIDEO_PATH}")
-
-    success, frame = video.read()
-    video.release()
-
-    if not success:
-        raise RuntimeError("Could not read the first video frame.")
-
-    save_image_safely(frame, output_path)
+def cache_reference_frame(frame):
+    save_image_safely(frame, config.FRAME_PATH)
     return frame
 
 
-def analyze_frame(frame, spaces):
-    display = frame.copy()
-    available = 0
-    results = []
-    frame_height, frame_width = frame.shape[:2]
+def _threshold_for(space, default_threshold):
+    if space.get("threshold") is not None:
+        return float(space["threshold"])
+    return float(default_threshold)
 
-    for index, (x, y, width, height) in enumerate(spaces, start=1):
-        x1 = max(0, int(x))
-        y1 = max(0, int(y))
-        x2 = min(frame_width, int(x + width))
-        y2 = min(frame_height, int(y + height))
 
-        parking_space = frame[y1:y2, x1:x2]
-        box_width = max(0, x2 - x1)
-        box_height = max(0, y2 - y1)
+def _space_quad(space):
+    quad = space.get("quad")
+    if isinstance(quad, (list, tuple)) and len(quad) == 4:
+        try:
+            return [[int(point[0]), int(point[1])] for point in quad]
+        except (TypeError, ValueError, IndexError):
+            pass
+    return quad_from_rect(int(space["x"]), int(space["y"]), int(space["w"]), int(space["h"]))
 
-        if parking_space.size == 0:
-            results.append(
-                {
-                    "id": index,
-                    "space": index,
-                    "status": "Unknown",
-                    "edge_ratio": 0,
-                    "x": x1,
-                    "y": y1,
-                    "w": box_width,
-                    "h": box_height,
-                }
+
+def _warp_space_crop(frame, quad):
+    width = max(
+        8,
+        int(
+            round(
+                max(
+                    math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]),
+                    math.hypot(quad[2][0] - quad[3][0], quad[2][1] - quad[3][1]),
+                )
             )
-            continue
+        ),
+    )
+    height = max(
+        8,
+        int(
+            round(
+                max(
+                    math.hypot(quad[3][0] - quad[0][0], quad[3][1] - quad[0][1]),
+                    math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1]),
+                )
+            )
+        ),
+    )
+    source = np.float32(quad)
+    destination = np.float32(
+        [[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]]
+    )
+    matrix = cv2.getPerspectiveTransform(source, destination)
+    return cv2.warpPerspective(frame, matrix, (width, height))
 
-        gray = cv2.cvtColor(parking_space, cv2.COLOR_BGR2GRAY)
+
+def classify_space(frame, space, default_threshold):
+    frame_height, frame_width = frame.shape[:2]
+    x = int(space["x"])
+    y = int(space["y"])
+    width = int(space["w"])
+    height = int(space["h"])
+    quad = _space_quad(space)
+    result = {
+        "id": int(space["id"]),
+        "status": UNKNOWN,
+        "edge_ratio": None,
+        "x": x,
+        "y": y,
+        "w": width,
+        "h": height,
+        "quad": quad,
+    }
+
+    if width <= 0 or height <= 0:
+        return result
+
+    for point_x, point_y in quad:
+        if point_x < 0 or point_y < 0 or point_x > frame_width or point_y > frame_height:
+            return result
+
+    try:
+        crop = _warp_space_crop(frame, quad)
+    except cv2.error:
+        if (
+            x < 0
+            or y < 0
+            or x + width > frame_width
+            or y + height > frame_height
+        ):
+            return result
+        crop = frame[y : y + height, x : x + width]
+    if crop is None or getattr(crop, "size", 0) == 0:
+        return result
+
+    try:
+        threshold = _threshold_for(space, default_threshold)
+    except (TypeError, ValueError):
+        return result
+
+    if not 0 <= threshold <= 1:
+        return result
+
+    try:
+        if crop.ndim == 2:
+            gray = crop
+        elif crop.ndim == 3 and crop.shape[2] == 1:
+            gray = crop[:, :, 0]
+        else:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         edges = cv2.Canny(blurred, 50, 150)
+        total_pixels = gray.shape[0] * gray.shape[1]
+        if total_pixels <= 0:
+            return result
+        edge_ratio = cv2.countNonZero(edges) / float(total_pixels)
+    except cv2.error:
+        return result
 
-        edge_pixels = cv2.countNonZero(edges)
-        total_pixels = parking_space.shape[0] * parking_space.shape[1]
-        edge_ratio = edge_pixels / total_pixels if total_pixels else 0
+    result["edge_ratio"] = round(float(edge_ratio), 4)
+    result["status"] = OCCUPIED if edge_ratio > threshold else AVAILABLE
+    return result
 
-        is_occupied = edge_ratio > EDGE_THRESHOLD
 
-        if is_occupied:
-            status = "Occupied"
-            color = (0, 0, 255)
-        else:
-            status = "Open"
-            color = (0, 255, 0)
-            available += 1
+def _count_statuses(results):
+    return {
+        "available": sum(1 for item in results if item["status"] == AVAILABLE),
+        "occupied": sum(1 for item in results if item["status"] == OCCUPIED),
+        "unknown": sum(1 for item in results if item["status"] == UNKNOWN),
+        "total": len(results),
+    }
 
-        results.append(
-            {
-                "id": index,
-                "space": index,
-                "status": status,
-                "edge_ratio": round(edge_ratio, 4),
-                "x": x1,
-                "y": y1,
-                "w": box_width,
-                "h": box_height,
-            }
-        )
 
-        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+def analyze_frame(
+    frame,
+    spaces,
+    default_threshold,
+    source_type,
+    processing_state,
+    replay,
+    reference_width,
+    reference_height,
+    smoother=None,
+):
+    observed_at = datetime.now().isoformat(timespec="seconds")
+    frame_height, frame_width = frame.shape[:2]
+    scaled = scale_spaces(
+        spaces,
+        reference_width,
+        reference_height,
+        frame_width,
+        frame_height,
+    )
+    display = frame.copy()
+    results = []
+
+    for space in scaled:
+        raw = classify_space(frame, space, default_threshold)
+        status = raw["status"]
+        if smoother is not None:
+            status = smoother.update(raw["id"], raw["status"])
+        raw["status"] = status
+        raw["observed_at"] = observed_at
+        results.append(raw)
+
+        color = STATUS_COLORS.get(status, STATUS_COLORS[UNKNOWN])
+        points = np.array(raw.get("quad") or _space_quad(raw), dtype=np.int32)
+        cv2.polylines(display, [points], True, color, 2)
+        label_x = int(points[:, 0].min())
+        label_y = int(points[:, 1].min())
         cv2.putText(
             display,
-            f"{index}: {status}",
-            (x1, max(y1 - 7, 20)),
+            f"{raw['id']}: {status}",
+            (label_x, max(label_y - 7, 20)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.45,
             color,
             2,
         )
 
-    total = len(spaces)
-    occupied = sum(1 for item in results if item["status"] == "Occupied")
-
+    counts = _count_statuses(results)
     cv2.putText(
         display,
-        f"Available: {available}/{total}",
+        f"Available {counts['available']}  Occupied {counts['occupied']}  Unknown {counts['unknown']}",
         (20, 35),
         cv2.FONT_HERSHEY_SIMPLEX,
-        1,
-        (255, 0, 0),
+        0.7,
+        (255, 255, 255),
         2,
     )
 
     status_data = {
-        "available": available,
-        "occupied": occupied,
-        "total": total,
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "available": counts["available"],
+        "occupied": counts["occupied"],
+        "unknown": counts["unknown"],
+        "total": counts["total"],
+        "source_type": source_type,
+        "processing_state": processing_state,
+        "replay": bool(replay),
+        "observed_at": observed_at,
         "frame_width": frame_width,
         "frame_height": frame_height,
+        "reference_width": reference_width,
+        "reference_height": reference_height,
         "spaces": results,
     }
+    return display, status_data
 
+
+def _document_threshold(document, fallback):
+    if fallback is not None:
+        return float(fallback)
+    if document.get("default_threshold") is not None:
+        return float(document["default_threshold"])
+    return float(EDGE_THRESHOLD)
+
+
+def _saved_threshold(document, fallback):
+    if document.get("default_threshold") is not None:
+        return float(document["default_threshold"])
+    return _document_threshold(document, fallback)
+
+
+def _frame_size(path):
+    if not path or not os.path.exists(path):
+        return None
+
+    image = cv2.imread(path)
+    if image is None or getattr(image, "size", 0) == 0:
+        return None
+    return int(image.shape[1]), int(image.shape[0])
+
+
+def infer_reference_document(document, frame, previous_image_path, save_path, default_threshold):
+    """Keep the setup frame size before a new input overwrites the cached photo."""
+
+    if document is None or (
+        document.get("reference_width") and document.get("reference_height")
+    ):
+        return document
+
+    previous = _frame_size(previous_image_path)
+    if previous is not None:
+        return ensure_reference_dimensions(
+            document,
+            previous[0],
+            previous[1],
+            save_path,
+            default_threshold,
+        )
+
+    if frame is not None:
+        return ensure_reference_dimensions(
+            document,
+            int(frame.shape[1]),
+            int(frame.shape[0]),
+            save_path,
+            default_threshold,
+        )
+
+    return document
+
+
+def _error_status(source_type, replay, message):
+    return {
+        "available": None,
+        "occupied": None,
+        "unknown": None,
+        "total": 0,
+        "spaces": [],
+        "source_type": source_type,
+        "processing_state": "error",
+        "replay": bool(replay),
+        "observed_at": None,
+        "error": message,
+    }
+
+
+def analyze_still(
+    frame,
+    publisher=None,
+    source_type="image",
+    processing_state="snapshot",
+    replay=False,
+    default_threshold=None,
+    document=None,
+):
+    if document is None:
+        document = load_space_document(config.SPACES_PATH)
+    if document is None or not document.get("spaces"):
+        raise RuntimeError("No parking spaces saved. Mark the stalls first.")
+
+    threshold = _document_threshold(document, default_threshold)
+    display, status_data = analyze_frame(
+        frame,
+        document["spaces"],
+        threshold,
+        source_type,
+        processing_state,
+        replay,
+        document.get("reference_width"),
+        document.get("reference_height"),
+        smoother=None,
+    )
+    save_image_safely(frame, config.LIVE_PATH)
+    if publisher is not None:
+        publisher.publish(status_data)
     return display, status_data
 
 
 def _wait_or_stop(show_window, delay_ms, stop_event):
     if show_window:
-        key = cv2.waitKey(delay_ms) & 0xFF
+        key = cv2.waitKey(max(int(delay_ms), 1)) & 0xFF
         return key in (ord("q"), ord("Q"))
 
-    timeout = max(delay_ms, 1) / 1000.0
-
+    timeout = max(int(delay_ms), 0) / 1000.0
     if stop_event is not None:
         return stop_event.wait(timeout)
-
-    time.sleep(timeout)
+    if timeout:
+        time.sleep(timeout)
     return False
 
 
-def run_detector(show_window=True, stop_event=None, spaces=None):
-    video = cv2.VideoCapture(VIDEO_PATH)
+def _publish(publisher, document):
+    if publisher is not None and document is not None:
+        publisher.publish(document)
 
-    if not video.isOpened():
-        raise FileNotFoundError(f"Could not open video: {VIDEO_PATH}")
 
-    fps = video.get(cv2.CAP_PROP_FPS) or 24
-    delay_ms = max(1, int(1000 / fps))
+def run_detector(
+    show_window=False,
+    stop_event=None,
+    input_path=None,
+    replay=False,
+    publisher=None,
+    stable_frames=None,
+    default_threshold=None,
+    update_every=UPDATE_EVERY_N_FRAMES,
+    delay_ms=None,
+    on_frame=None,
+    on_state=None,
+):
+    path = input_path
+    if not path:
+        settings = config.load_settings()
+        path = settings.get("input_path")
+    if not path:
+        raise FileNotFoundError("Choose an image or video file before processing.")
+
+    capture = cv2.VideoCapture(path)
+    outcome = "running"
+    error_message = None
+    last_document = None
+    last_frame = None
+    frames_read = 0
+    just_rewound = False
+    fallback_threshold = (
+        EDGE_THRESHOLD if default_threshold is None else default_threshold
+    )
 
     try:
-        success, first_frame = video.read()
+        if not capture.isOpened():
+            raise ValueError(f"Could not open video: {path}")
 
-        if not success:
+        success, first_frame = capture.read()
+        if not success or first_frame is None:
             raise RuntimeError("Could not read the first video frame.")
 
-        save_image_safely(first_frame, FRAME_PATH)
+        document, _signature, _revision = load_latest_space_document(config.SPACES_PATH)
+        if document is not None:
+            document = infer_reference_document(
+                document,
+                first_frame,
+                config.FRAME_PATH,
+                config.SPACES_PATH,
+                fallback_threshold,
+            )
 
-        if spaces is None:
-            spaces = load_spaces()
+        cache_reference_frame(first_frame)
+        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-        if spaces is None:
+        if document is None:
             if not show_window:
                 raise RuntimeError(
                     "No parking spaces saved. Open the dashboard to mark stalls."
                 )
-
-            spaces = generate_spaces_from_rows(first_frame)
-
-            if not preview_spaces(first_frame, spaces):
+            document = {
+                "reference_width": first_frame.shape[1],
+                "reference_height": first_frame.shape[0],
+                "default_threshold": fallback_threshold,
+                "spaces": generate_spaces_from_rows(first_frame),
+            }
+            if not preview_spaces(first_frame, document["spaces"]):
                 raise RuntimeError("Generated spaces were not saved.")
+            save_space_document(document, config.SPACES_PATH)
 
-            save_spaces(spaces)
-            print(f"Saved coordinates to: {SPACES_PATH}")
-        else:
-            print(f"Loaded {len(spaces)} saved parking spaces.")
+        document, seen_signature, seen_revision = load_latest_space_document(
+            config.SPACES_PATH
+        )
+        if document is None or not document.get("spaces"):
+            raise RuntimeError("No parking spaces saved. Open the dashboard to mark stalls.")
 
-        video.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-        frame_number = 0
-        failed_reads = 0
-
-        print("Video detector is running.")
+        threshold = _document_threshold(document, default_threshold)
+        required = (
+            config.DEFAULT_STABLE_FRAMES if stable_frames is None else stable_frames
+        )
+        smoother = StatusSmoother(required)
+        fps = capture.get(cv2.CAP_PROP_FPS) or 24
+        frame_delay = delay_ms if delay_ms is not None else max(1, int(1000 / fps))
+        publish_every = max(1, int(update_every))
 
         if show_window:
             print("Press Q in the video window to stop.")
 
-        while stop_event is None or not stop_event.is_set():
-            success, frame = video.read()
-
-            if not success:
-                failed_reads += 1
-
-                if failed_reads > MAX_READ_FAILURES:
-                    raise RuntimeError("Could not read video frames.")
-
-                video.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                continue
-
-            failed_reads = 0
-            display, status_data = analyze_frame(frame, spaces)
-
-            if frame_number % UPDATE_EVERY_N_FRAMES == 0:
-                save_json_safely(status_data, STATUS_PATH)
-                save_image_safely(frame, LIVE_PATH)
-
-            if show_window:
-                cv2.imshow("Live Parking Monitor", display)
-
-            frame_number += 1
-
-            if _wait_or_stop(show_window, delay_ms, stop_event):
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                outcome = "stopped"
                 break
 
-    finally:
-        video.release()
+            success, frame = capture.read()
+            if not success or frame is None:
+                if frames_read == 0:
+                    raise RuntimeError("Could not read the first video frame.")
+                if replay:
+                    if just_rewound:
+                        raise RuntimeError("Could not replay the video.")
+                    capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    smoother.reset()
+                    just_rewound = True
+                    continue
+                outcome = "completed"
+                break
 
+            reloaded = _reload_spaces(seen_signature, seen_revision)
+            if reloaded is not None:
+                document, seen_signature, seen_revision = reloaded
+                threshold = _saved_threshold(document, default_threshold)
+                smoother.reset()
+
+            just_rewound = False
+            frames_read += 1
+            last_frame = frame
+            _display, status_data = analyze_frame(
+                frame,
+                document["spaces"],
+                threshold,
+                "video",
+                "running",
+                replay,
+                document.get("reference_width"),
+                document.get("reference_height"),
+                smoother=smoother,
+            )
+            last_document = status_data
+
+            if reloaded is not None or frames_read == 1 or frames_read % publish_every == 0:
+                save_image_safely(frame, config.LIVE_PATH)
+                _publish(publisher, status_data)
+
+            if show_window:
+                cv2.imshow("Parking Monitor", _display)
+
+            if on_frame is not None:
+                on_frame(frames_read)
+
+            if _wait_or_stop(show_window, frame_delay, stop_event):
+                outcome = "stopped"
+                break
+    except Exception as error:
+        outcome = "error"
+        error_message = str(error)
+        raise
+    finally:
+        capture.release()
         if show_window:
-            cv2.destroyAllWindows()
+            close_opencv_windows()
+
+        if last_document is not None:
+            final_document = dict(last_document)
+            final_document["processing_state"] = outcome
+            final_document["replay"] = bool(replay)
+            if error_message:
+                final_document["error"] = error_message
+            if last_frame is not None and outcome in {"stopped", "completed", "error"}:
+                try:
+                    save_image_safely(last_frame, config.LIVE_PATH)
+                except OSError:
+                    pass
+            _publish(publisher, final_document)
+        elif outcome == "error":
+            _publish(
+                publisher,
+                _error_status("video", replay, error_message or "Video processing failed."),
+            )
+
+        if on_state is not None:
+            on_state(outcome)
+
+    return {"frames": frames_read, "state": outcome}
+
+
+def _reload_spaces(seen_signature, seen_revision):
+    signature = spaces_file_signature(config.SPACES_PATH)
+    revision = current_spaces_revision()
+    if signature == seen_signature and revision == seen_revision:
+        return None
+
+    updated, signature, revision = load_latest_space_document(config.SPACES_PATH)
+    if updated is None or not updated.get("spaces"):
+        return None
+    if signature == seen_signature and revision == seen_revision:
+        return None
+    return updated, signature, revision
 
 
 if __name__ == "__main__":
