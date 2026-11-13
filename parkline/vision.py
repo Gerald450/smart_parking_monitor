@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -7,7 +8,7 @@ import urllib.request
 import cv2
 
 from parkline import config
-from parkline.spaces import space_from_raw, split_rows_into_spaces
+from parkline.spaces import quad_area, space_from_raw, split_rows_into_spaces
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MODEL = "qwen/qwen3.8-27b"
@@ -22,16 +23,12 @@ NO_STALLS_MESSAGE = (
     "AI detect did not find painted stalls. Draw the rows instead."
 )
 
-_SYSTEM_PROMPT = (
-    "You map painted parking stalls in lot photos. "
-    "Return JSON only. Coordinates are integer pixels. "
-    "The origin is the top-left of the image; x increases right and y increases down. "
-    "A row is one strip of adjacent stalls that share the same painted lines. "
-    "quad is four corners of that whole row, clockwise from the most top-left stall corner. "
-    "count is how many individual parking spaces are in the row. "
-    "Follow painted stall edges, including parallelograms from an angled camera. "
-    "Skip driving aisles, sidewalks, grass, curb islands, roads, and cars that are not in a stall. "
-    "Include empty painted stalls."
+STRAIGHT_USER_HINT = (
+    "Each row is one car tall and rectangular. Cover every painted parking row."
+)
+ANGLED_USER_HINT = (
+    "Each row follows the painted parallelograms. Corners may be diagonal. "
+    "Do not return axis-aligned rectangles."
 )
 
 
@@ -49,13 +46,15 @@ def has_api_key(explicit=None):
     return bool(resolve_api_key(explicit))
 
 
-def detect_spaces_with_ai(frame, api_key=None, requester=None):
+def detect_spaces_with_ai(frame, api_key=None, requester=None, layout="straight"):
     key = resolve_api_key(api_key)
     if not key:
         raise ValueError(MISSING_KEY_MESSAGE)
     if frame is None or getattr(frame, "size", 0) == 0:
         raise ValueError("Choose an image or video before detecting stalls.")
 
+    layout = config.normalize_lot_layout(layout)
+    system_prompt, user_hint = _prompt_for_layout(layout)
     jpeg, send_width, send_height, scale = _encode_frame(frame)
     orig_height, orig_width = frame.shape[:2]
     body = {
@@ -64,7 +63,7 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None):
         "max_completion_tokens": 8192,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
@@ -72,9 +71,9 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None):
                         "type": "text",
                         "text": (
                             f"This parking-lot photo is {send_width}x{send_height} pixels. "
-                            "Return JSON of the form "
-                            '{"rows":[{"quad":[[x,y],[x,y],[x,y],[x,y]],"count":4}]}. '
-                            "Cover every painted parking row."
+                            "Return a JSON object of the form "
+                            '{"rows":[{"quad":[[x,y],[x,y],[x,y],[x,y]],"count":3}]}. '
+                            + user_hint
                         ),
                     },
                     {
@@ -92,49 +91,54 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None):
         requester = _post_groq
     raw = requester(key, body)
     payload = _scale_payload(_parse_model_payload(raw), scale, orig_width, orig_height)
-    return spaces_from_model_payload(payload, orig_width, orig_height)
+    return spaces_from_model_payload(
+        payload, orig_width, orig_height, frame=frame, layout=layout
+    )
 
 
-def spaces_from_model_payload(payload, width, height):
-    if not isinstance(payload, dict):
-        raise ValueError(NO_STALLS_MESSAGE)
+def _prompt_for_layout(layout):
+    if layout == "angled":
+        from parkline.vision_angled import SYSTEM_PROMPT
 
-    rows = []
-    counts = []
-    for item in payload.get("rows") or []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            count = int(item.get("count", 0))
-        except (TypeError, ValueError):
-            continue
-        if count < 1:
-            continue
-        try:
-            quad = _fit_quad(item.get("quad"), width, height)
-        except ValueError:
-            continue
-        rows.append({"quad": quad})
-        counts.append(min(count, MAX_ROW_STALLS))
+        return SYSTEM_PROMPT, ANGLED_USER_HINT
+    from parkline.vision_straight import SYSTEM_PROMPT
 
-    if rows:
-        return split_rows_into_spaces(rows, counts, width, height)
+    return SYSTEM_PROMPT, STRAIGHT_USER_HINT
 
-    spaces = []
-    for index, item in enumerate(payload.get("stalls") or payload.get("spaces") or [], start=1):
-        try:
-            if isinstance(item, dict) and item.get("quad"):
-                raw = {"id": index, "quad": _fit_quad(item.get("quad"), width, height)}
-            else:
-                raw = _fit_box(item, width, height)
-                raw["id"] = index
-            spaces.append(space_from_raw(raw, index))
-        except (TypeError, ValueError, KeyError):
-            continue
 
-    if len(spaces) < 1:
-        raise ValueError(NO_STALLS_MESSAGE)
-    return spaces
+def spaces_from_model_payload(payload, width, height, frame=None, layout="straight"):
+    layout = config.normalize_lot_layout(layout)
+    if layout == "angled":
+        from parkline.vision_angled import spaces_from_angled_payload
+
+        return spaces_from_angled_payload(payload, width, height, frame=frame)
+    from parkline.vision_straight import spaces_from_straight_payload
+
+    return spaces_from_straight_payload(payload, width, height, frame=frame)
+
+
+def _corrected_count(quad, count, typical=70.0):
+    p0, p1, p2, p3 = quad
+    along_row = (
+        math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        + math.hypot(p2[0] - p3[0], p2[1] - p3[1])
+    ) / 2.0
+    along_depth = (
+        math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        + math.hypot(p3[0] - p0[0], p3[1] - p0[1])
+    ) / 2.0
+    along = along_row if along_row >= along_depth else along_depth
+    if along <= 0 or count < 1:
+        return count
+    stall_width = along / float(count)
+    if stall_width <= typical * 1.45:
+        return count
+    estimated = max(count, int(round(along / typical)))
+    while estimated > 1 and along / estimated < 45:
+        estimated -= 1
+    if estimated > count:
+        return min(estimated, MAX_ROW_STALLS)
+    return count
 
 
 def _encode_frame(frame):
@@ -189,14 +193,22 @@ def _http_error_message(error):
         detail = str((payload.get("error") or {}).get("message") or payload.get("error") or "")
     except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
         detail = raw.strip()
+    lowered = (detail or raw or "").lower()
     if "1010" in (detail or raw):
         return "Groq blocked this app's request. Restart python app.py after updating Parkline."
-    if error.code in (401, 403):
+    if error.code == 401 or "invalid api key" in lowered or "incorrect api key" in lowered:
         return "Groq rejected the API key. Check Detection settings or .env."
+    if error.code == 403 and ("access denied" in lowered or "network" in lowered):
+        return (
+            "Groq blocked this network. The API key is fine. "
+            "Turn off a VPN, try a phone hotspot, or another Wi-Fi."
+        )
     if error.code == 429:
         return "Groq is rate-limited. Wait a moment and try again."
     if detail:
         return "AI detect failed: " + detail[:240]
+    if error.code in (401, 403):
+        return "Groq rejected the API key. Check Detection settings or .env."
     return "AI detect failed (HTTP %s)." % error.code
 
 
@@ -218,10 +230,55 @@ def _parse_model_payload(raw):
         text = text.strip()
     try:
         payload = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise ValueError("AI detect returned an unreadable stall list. Try again.") from error
+    except json.JSONDecodeError:
+        payload = _extract_json(text)
+        if payload is None:
+            raise ValueError("AI detect returned an unreadable stall list. Try again.")
+    return _coerce_payload(payload)
+
+
+def _extract_json(text):
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = text.find(opener)
+        end = text.rfind(closer)
+        if start < 0 or end <= start:
+            continue
+        try:
+            return json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _looks_like_row(item):
+    return isinstance(item, dict) and (
+        item.get("quad") is not None or item.get("count") is not None
+    )
+
+
+def _looks_like_stall(item):
+    if not isinstance(item, dict):
+        return False
+    if item.get("quad") is not None and item.get("count") is None:
+        return True
+    return any(key in item for key in ("x", "w", "width", "box"))
+
+
+def _coerce_payload(payload):
+    if isinstance(payload, list):
+        if payload and _looks_like_row(payload[0]) and not (
+            _looks_like_stall(payload[0]) and payload[0].get("count") is None
+        ):
+            return {"rows": payload}
+        return {"stalls": payload}
     if not isinstance(payload, dict):
         raise ValueError(NO_STALLS_MESSAGE)
+    if payload.get("rows") or payload.get("stalls") or payload.get("spaces"):
+        return payload
+    for key in ("result", "data", "parking", "lot", "parking_rows"):
+        inner = payload.get(key)
+        if isinstance(inner, (dict, list)):
+            return _coerce_payload(inner)
     return payload
 
 
@@ -271,6 +328,60 @@ def _scale_point(point, scale, width, height):
         int(round(min(max(x, 0), width))),
         int(round(min(max(y, 0), height))),
     ]
+
+
+def _usable_quad(value, width, height, min_area=64):
+    try:
+        fitted = _fit_quad(value, width, height)
+    except (TypeError, ValueError):
+        return None
+    if _unique_point_count(fitted) < 3:
+        return None
+    if quad_area(fitted) >= min_area:
+        return fitted
+    ordered = _order_quad_corners(fitted)
+    if _unique_point_count(ordered) < 3 or quad_area(ordered) < min_area:
+        return None
+    return ordered
+
+
+def _unique_point_count(quad):
+    return len({(point[0], point[1]) for point in quad})
+
+
+def _order_quad_corners(quad):
+    cx = sum(point[0] for point in quad) / 4.0
+    cy = sum(point[1] for point in quad) / 4.0
+    ordered = sorted(
+        quad,
+        key=lambda point: math.atan2(point[1] - cy, point[0] - cx),
+    )
+    start = min(
+        range(4),
+        key=lambda index: (ordered[index][1], ordered[index][0]),
+    )
+    rotated = ordered[start:] + ordered[:start]
+    return [[int(point[0]), int(point[1])] for point in rotated]
+
+
+def _split_model_row(quad, count, width, height):
+    count = min(max(int(count), 1), MAX_ROW_STALLS)
+    try:
+        return split_rows_into_spaces([{"quad": quad}], [count], width, height)
+    except ValueError:
+        return []
+
+
+def _renumber_spaces(spaces):
+    cleaned = []
+    for index, space in enumerate(spaces, start=1):
+        raw = dict(space)
+        raw["id"] = index
+        try:
+            cleaned.append(space_from_raw(raw, index))
+        except ValueError:
+            continue
+    return cleaned
 
 
 def _fit_quad(value, width, height):
