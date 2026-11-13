@@ -19,6 +19,14 @@ FRAME_PATH = os.path.join(RUNTIME_DIR, "lot_frame.jpg")
 
 DEFAULT_EDGE_THRESHOLD = 0.08
 DEFAULT_STABLE_FRAMES = 5
+LOT_LAYOUTS = ("straight", "angled")
+DEFAULT_LOT_LAYOUT = "straight"
+
+
+def normalize_lot_layout(value, default=DEFAULT_LOT_LAYOUT):
+    if isinstance(value, str) and value.strip().lower() in LOT_LAYOUTS:
+        return value.strip().lower()
+    return default
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
@@ -57,6 +65,7 @@ def default_settings():
         "edge_threshold": DEFAULT_EDGE_THRESHOLD,
         "stable_frames": DEFAULT_STABLE_FRAMES,
         "groq_api_key": "",
+        "lot_layout": DEFAULT_LOT_LAYOUT,
     }
     if os.path.isfile(VIDEO_PATH):
         settings["input_path"] = VIDEO_PATH
@@ -101,23 +110,30 @@ def load_settings():
     if isinstance(key, str) and key.strip():
         settings["groq_api_key"] = key.strip()
 
+    settings["lot_layout"] = normalize_lot_layout(raw.get("lot_layout"))
     return settings
 
 
 def save_settings(settings):
     stored_key = ""
+    stored_layout = DEFAULT_LOT_LAYOUT
     if os.path.isfile(SETTINGS_PATH):
         try:
             with open(SETTINGS_PATH, "r", encoding="utf-8") as file:
                 previous = json.load(file)
-            if isinstance(previous, dict) and isinstance(previous.get("groq_api_key"), str):
-                stored_key = previous.get("groq_api_key") or ""
+            if isinstance(previous, dict):
+                if isinstance(previous.get("groq_api_key"), str):
+                    stored_key = previous.get("groq_api_key") or ""
+                stored_layout = normalize_lot_layout(previous.get("lot_layout"), stored_layout)
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             stored_key = ""
+            stored_layout = DEFAULT_LOT_LAYOUT
 
     if "groq_api_key" in settings:
         key = settings.get("groq_api_key") or ""
         stored_key = key.strip() if isinstance(key, str) else ""
+    if "lot_layout" in settings:
+        stored_layout = normalize_lot_layout(settings.get("lot_layout"), stored_layout)
 
     payload = {
         "input_path": settings.get("input_path"),
@@ -125,6 +141,7 @@ def save_settings(settings):
         "edge_threshold": float(settings.get("edge_threshold", DEFAULT_EDGE_THRESHOLD)),
         "stable_frames": int(settings.get("stable_frames", DEFAULT_STABLE_FRAMES)),
         "groq_api_key": stored_key,
+        "lot_layout": stored_layout,
     }
     save_json_safely(payload, SETTINGS_PATH)
     return payload
