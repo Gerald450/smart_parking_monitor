@@ -73,26 +73,51 @@ MIN_STALL_HEIGHT = 28
 MAX_STALL_HEIGHT = 130
 
 
-def auto_detect_spaces(frame):
-    paint = _raw_paint_mask(frame)
-    angle = _dominant_horizontal_paint_angle(paint)
+def auto_detect_spaces(frame, layout="straight"):
+    layout = config.normalize_lot_layout(layout)
+    if layout == "angled":
+        return auto_detect_angled_spaces(frame)
+    return auto_detect_straight_spaces(frame)
+
+
+def auto_detect_straight_spaces(frame):
     scored = []
     last_error = None
 
     # Overhead lots have faint/occluded dividers, so recover columns from
     # parking blocks instead of requiring every paint line to be visible.
-    if abs(angle) < 10:
-        try:
-            scored.append(_finalize_spaces(_overhead_block_spaces(frame)))
-        except ValueError as error:
-            last_error = error
+    try:
+        scored.append(_finalize_spaces(_overhead_block_spaces(frame)))
+    except ValueError as error:
+        last_error = error
 
+    try:
+        candidates = _grid_spaces_from_paint(frame, _line_paint_mask(frame))
+        scored.append(_finalize_spaces(candidates))
+    except ValueError as error:
+        last_error = error
+
+    best = max(scored, key=len, default=[])
+    if len(best) < 6 or _boxes_overlap_too_much(best):
+        if last_error is not None and not best:
+            raise last_error
+        raise ValueError(
+            "Auto-detect found too few stalls. Draw them manually instead."
+        )
+    return best
+
+
+def auto_detect_angled_spaces(frame):
+    paint = _raw_paint_mask(frame)
+    angle = _dominant_horizontal_paint_angle(paint)
+    scored = []
+    last_error = None
+    height, width = frame.shape[:2]
     attempts = [(frame, None)]
-    if abs(angle) >= 8:
+    if abs(angle) >= 4:
         rotated, matrix = _rotate_image(frame, angle)
         attempts.insert(0, (rotated, matrix))
 
-    height, width = frame.shape[:2]
     for working, matrix in attempts:
         try:
             candidates = _grid_spaces_from_paint(working, _line_paint_mask(working))
@@ -109,13 +134,9 @@ def auto_detect_spaces(frame):
 
     best = max(scored, key=len, default=[])
     if len(best) < 6 or _boxes_overlap_too_much(best):
-        if abs(angle) >= 10:
-            raise ValueError(ANGLED_LOT_MESSAGE)
         if last_error is not None and not best:
             raise last_error
-        raise ValueError(
-            "Auto-detect found too few stalls. Draw them manually instead."
-        )
+        raise ValueError(ANGLED_LOT_MESSAGE)
     return best
 
 
