@@ -11,39 +11,61 @@ const backBtn = document.getElementById("back-btn");
 const undoBtn = document.getElementById("undo-btn");
 const autoBtn = document.getElementById("auto-btn");
 const autoLiveBtn = document.getElementById("auto-live-btn");
+const aiBtn = document.getElementById("ai-btn");
+const aiLiveBtn = document.getElementById("ai-live-btn");
+const groqKeyInput = document.getElementById("groq-key");
 const deleteBtn = document.getElementById("delete-btn");
+const duplicateBtn = document.getElementById("duplicate-btn");
 const editLiveBtn = document.getElementById("edit-live-btn");
 const resetBtn = document.getElementById("reset-btn");
+const stopBtn = document.getElementById("stop-btn");
+const changeInputBtn = document.getElementById("change-input-btn");
 const lotImage = document.getElementById("lot-image");
 const lotOverlay = document.getElementById("lot-overlay");
+const lotTitle = document.getElementById("lot-title");
+const sourceLine = document.getElementById("source-line");
+const sourcePill = document.getElementById("source-pill");
 const availableCount = document.getElementById("available-count");
-const totalCount = document.getElementById("total-count");
+const occupiedCount = document.getElementById("occupied-count");
+const unknownCount = document.getElementById("unknown-count");
 const suggestion = document.getElementById("suggestion");
 const updatedAt = document.getElementById("updated-at");
 const livePill = document.getElementById("live-pill");
 const clock = document.getElementById("clock");
 const stallBoard = document.getElementById("stall-board");
 const ringFill = document.getElementById("ring-fill");
+const openPercent = document.getElementById("open-percent");
+const capacityLine = document.getElementById("capacity-line");
+const inputForm = document.getElementById("input-form");
+const inputList = document.getElementById("input-list");
+const inputPath = document.getElementById("input-path");
+const replayToggle = document.getElementById("replay-toggle");
+const stableFramesInput = document.getElementById("stable-frames");
+const edgeThresholdInput = document.getElementById("edge-threshold");
+const useInputBtn = document.getElementById("use-input-btn");
+const inputKind = document.getElementById("input-kind");
+const inputError = document.getElementById("input-error");
+const rowCountFields = document.getElementById("row-count-fields");
+const thresholdField = document.getElementById("threshold-field");
+const spaceThreshold = document.getElementById("space-threshold");
+const setupStage = document.getElementById("setup-stage");
+const liveStage = document.getElementById("live-stage");
 
 const RING_LENGTH = 2 * Math.PI * 40;
+const POLL_MS = 2000;
+const KNOWN_STATUSES = new Set(["AVAILABLE", "OCCUPIED", "UNKNOWN"]);
 
 const STEP_COPY = [
   {
-    title: "Find the parking stalls",
-    help: "Parkline can scan the lot photo for painted stall rows. Or draw one typical space yourself, then box each row.",
-    hint: "Auto-detect, or drag a box around one stall",
-    next: "Next",
+    title: "Mark each parking row",
+    help: "Click the four painted corners of a parking row, going around its outline. Then enter how many spaces are in that row.",
+    hint: "Click corner 1 of 4",
+    next: "Generate spaces",
   },
   {
-    title: "Box each parking row",
-    help: "Draw one long rectangle around every row of stalls. Press Next when all rows are marked.",
-    hint: "Drag a box around a whole row",
-    next: "Preview stalls",
-  },
-  {
-    title: "Adjust the stalls",
-    help: "Drag a box to move it. Pull a corner to resize. Draw on empty asphalt to add a stall. Select one and press Delete to remove it.",
-    hint: "Click a stall to edit it",
+    title: "Adjust the spaces",
+    help: "Drag a corner to follow the painted stall. Duplicate a space onto another row. Arrow keys nudge; Delete removes the selection.",
+    hint: "Click a space to edit it",
     next: "Start monitoring",
   },
 ];
@@ -52,8 +74,9 @@ let lotPhoto = null;
 let step = 0;
 let drawing = null;
 let drawStart = null;
-let reference = null;
 let rows = [];
+let rowCounts = [];
+let pendingPoints = [];
 let previewSpaces = [];
 let currentFilter = "all";
 let selectedStall = null;
@@ -66,6 +89,11 @@ let editOrigin = null;
 let editingExisting = false;
 
 const HANDLE_SIZE = 18;
+
+function fitStage(stage, width, height) {
+  if (!stage || !width || !height) return;
+  stage.style.aspectRatio = `${width} / ${height}`;
+}
 
 function show(view) {
   const isSetup = view === "setup";
@@ -135,56 +163,128 @@ function clampBox(box) {
   let [x, y, width, height] = box;
   const maxWidth = canvas.width || 1;
   const maxHeight = canvas.height || 1;
-  width = Math.max(16, width);
-  height = Math.max(16, height);
-  x = Math.min(Math.max(0, x), maxWidth - width);
-  y = Math.min(Math.max(0, y), maxHeight - height);
+  width = Math.max(8, width);
+  height = Math.max(8, height);
+  x = Math.min(Math.max(0, x), Math.max(0, maxWidth - width));
+  y = Math.min(Math.max(0, y), Math.max(0, maxHeight - height));
   width = Math.min(width, maxWidth - x);
   height = Math.min(height, maxHeight - y);
   return [Math.round(x), Math.round(y), Math.round(width), Math.round(height)];
 }
 
-function stallContains(box, point, pad = 0) {
+function rectOf(space) {
+  return [space.x, space.y, space.w, space.h];
+}
+
+function clampPoint(point) {
+  return {
+    x: Math.min(Math.max(0, Math.round(point.x)), canvas.width || 0),
+    y: Math.min(Math.max(0, Math.round(point.y)), canvas.height || 0),
+  };
+}
+
+function rectToQuad(box) {
+  const [x, y, width, height] = box;
+  return [
+    [x, y],
+    [x + width, y],
+    [x + width, y + height],
+    [x, y + height],
+  ];
+}
+
+function quadOf(space) {
+  if (Array.isArray(space.quad) && space.quad.length === 4) {
+    return space.quad.map((point) => [Number(point[0]), Number(point[1])]);
+  }
+  return rectToQuad(rectOf(space));
+}
+
+function applyQuad(space, quad) {
+  const points = quad.map((point) => [
+    Math.round(point[0]),
+    Math.round(point[1]),
+  ]);
+  const xs = points.map((point) => point[0]);
+  const ys = points.map((point) => point[1]);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  space.quad = points;
+  space.x = x;
+  space.y = y;
+  space.w = Math.max(1, Math.max(...xs) - x);
+  space.h = Math.max(1, Math.max(...ys) - y);
+}
+
+function assignRect(space, box) {
+  applyQuad(space, rectToQuad(box));
+}
+
+function translateQuad(quad, dx, dy) {
+  return quad.map(([x, y]) => [x + dx, y + dy]);
+}
+
+function clampQuad(quad) {
+  const xs = quad.map((point) => point[0]);
+  const ys = quad.map((point) => point[1]);
+  let dx = 0;
+  let dy = 0;
+  if (Math.min(...xs) < 0) dx = -Math.min(...xs);
+  if (Math.min(...ys) < 0) dy = -Math.min(...ys);
+  if (Math.max(...xs) > canvas.width) dx = canvas.width - Math.max(...xs);
+  if (Math.max(...ys) > canvas.height) dy = canvas.height - Math.max(...ys);
+  return translateQuad(quad, dx, dy);
+}
+
+function pointInQuad(quad, point) {
+  const shape = new Path2D();
+  shape.moveTo(quad[0][0], quad[0][1]);
+  for (let index = 1; index < 4; index += 1) {
+    shape.lineTo(quad[index][0], quad[index][1]);
+  }
+  shape.closePath();
+  return context.isPointInPath(shape, point.x, point.y);
+}
+
+function nextSpaceId() {
+  const ids = previewSpaces.map((space) => Number(space.id) || 0);
+  return Math.max(0, ...ids) + 1;
+}
+
+function stallContains(box, point, padAmount = 0) {
   const [x, y, width, height] = box;
   return (
-    point.x >= x - pad &&
-    point.x <= x + width + pad &&
-    point.y >= y - pad &&
-    point.y <= y + height + pad
+    point.x >= x - padAmount &&
+    point.x <= x + width + padAmount &&
+    point.y >= y - padAmount &&
+    point.y <= y + height + padAmount
   );
 }
 
-function handleAt(box, point) {
-  const [x, y, width, height] = box;
-  const handles = {
-    nw: [x, y],
-    ne: [x + width, y],
-    sw: [x, y + height],
-    se: [x + width, y + height],
-  };
-
-  for (const [name, [handleX, handleY]] of Object.entries(handles)) {
+function handleAt(space, point) {
+  const quad = quadOf(space);
+  for (let index = 0; index < 4; index += 1) {
+    const [handleX, handleY] = quad[index];
     if (
       Math.abs(point.x - handleX) <= HANDLE_SIZE &&
       Math.abs(point.y - handleY) <= HANDLE_SIZE
     ) {
-      return name;
+      return index;
     }
   }
-
-  if (stallContains(box, point)) return "move";
+  if (pointInQuad(quad, point)) return "move";
   return null;
 }
 
 function hitTestStall(point) {
   if (selectedEditIndex != null && previewSpaces[selectedEditIndex]) {
     const handle = handleAt(previewSpaces[selectedEditIndex], point);
-    if (handle) return { index: selectedEditIndex, handle };
+    if (handle !== null) return { index: selectedEditIndex, handle };
   }
 
   for (let index = previewSpaces.length - 1; index >= 0; index -= 1) {
     const handle = handleAt(previewSpaces[index], point);
-    if (handle) return { index, handle };
+    if (handle !== null) return { index, handle };
   }
 
   return null;
@@ -202,9 +302,9 @@ function resizedBox(origin, handle, point) {
 }
 
 function cursorForHandle(handle) {
-  if (handle === "nw" || handle === "se") return "nwse-resize";
-  if (handle === "ne" || handle === "sw") return "nesw-resize";
   if (handle === "move") return "grab";
+  if (handle === 0 || handle === 2) return "nwse-resize";
+  if (handle === 1 || handle === 3) return "nesw-resize";
   return "crosshair";
 }
 
@@ -217,32 +317,108 @@ function drawHandle(x, y) {
   context.strokeRect(x - size / 2, y - size / 2, size, size);
 }
 
-function updateEditorChrome() {
-  const editing = step === 2;
-  deleteBtn.hidden = !editing || selectedEditIndex == null;
-
-  if (!editing) return;
-
-  if (selectedEditIndex != null) {
-    drawHint.textContent = `Stall ${selectedEditIndex + 1} selected · drag to move · Delete to remove`;
-  } else {
-    drawHint.textContent = `Drag a stall to move it, or draw a new box · ${previewSpaces.length} stalls`;
+function renderRowCountFields() {
+  const showCounts = step === 0 && rows.length > 0;
+  rowCountFields.hidden = !showCounts;
+  if (!showCounts) {
+    rowCountFields.replaceChildren();
+    return;
   }
+
+  const inputs = [...rowCountFields.querySelectorAll("input")];
+  if (inputs.length === rows.length) return;
+
+  rowCountFields.replaceChildren();
+  rows.forEach((row, index) => {
+    const label = document.createElement("label");
+    label.className = "row-count";
+    label.textContent = `Row ${index + 1} spaces`;
+    const input = document.createElement("input");
+    input.id = `row-count-${index}`;
+    input.type = "number";
+    input.min = "1";
+    input.step = "1";
+    input.value = rowCounts[index] || "";
+    input.addEventListener("input", () => {
+      rowCounts[index] = input.value;
+    });
+    label.appendChild(input);
+    rowCountFields.appendChild(label);
+  });
+}
+
+function updateEditorChrome() {
+  const editing = step === 1;
+  const hasSelection = editing && selectedEditIndex != null;
+  deleteBtn.hidden = !hasSelection;
+  duplicateBtn.hidden = !hasSelection;
+  thresholdField.hidden = !hasSelection;
+  undoBtn.hidden = step !== 0;
+  autoBtn.hidden = step !== 0;
+  aiBtn.hidden = step !== 0;
+
+  if (hasSelection) {
+    const space = previewSpaces[selectedEditIndex];
+    spaceThreshold.value = space.threshold == null ? "" : String(space.threshold);
+    drawHint.textContent = `Space ${space.id} selected. Drag a corner to follow the painted stall.`;
+  } else if (editing) {
+    drawHint.textContent = `Drag a space to move it, or click four corners to add one. ${previewSpaces.length} spaces`;
+  } else if (pendingPoints.length) {
+    drawHint.textContent = `Click corner ${pendingPoints.length + 1} of 4`;
+  }
+
+  renderRowCountFields();
 }
 
 function drawBox(box, color, label) {
-  const [x, y, width, height] = box;
-  context.strokeStyle = color;
+  drawQuad(rectToQuad(box), color, label);
+}
+
+function drawQuad(quad, color, label) {
+  if (!quad || quad.length < 2) return;
+  context.beginPath();
+  context.moveTo(quad[0][0], quad[0][1]);
+  for (let index = 1; index < quad.length; index += 1) {
+    context.lineTo(quad[index][0], quad[index][1]);
+  }
+  context.closePath();
   context.fillStyle = color.replace(")", ", 0.18)").replace("rgb", "rgba");
+  context.strokeStyle = color;
   context.lineWidth = 3;
-  context.fillRect(x, y, width, height);
-  context.strokeRect(x, y, width, height);
+  context.fill();
+  context.stroke();
 
   if (label) {
     context.fillStyle = "#f3efe4";
     context.font = "20px 'IBM Plex Mono', monospace";
-    context.fillText(label, x + 8, y + 24);
+    context.fillText(label, quad[0][0] + 8, quad[0][1] + 24);
   }
+}
+
+function scaleSpacesToPhoto(spaces, referenceWidth, referenceHeight) {
+  const copies = spaces.map((space) => ({ ...space }));
+  if (!lotPhoto || !referenceWidth || !referenceHeight) return copies;
+
+  const scaleX = lotPhoto.naturalWidth / referenceWidth;
+  const scaleY = lotPhoto.naturalHeight / referenceHeight;
+  if (Math.abs(scaleX - 1) < 0.0001 && Math.abs(scaleY - 1) < 0.0001) return copies;
+
+  return copies.map((space) => {
+    const scaled = {
+      ...space,
+      x: Math.round(space.x * scaleX),
+      y: Math.round(space.y * scaleY),
+      w: Math.max(1, Math.round(space.w * scaleX)),
+      h: Math.max(1, Math.round(space.h * scaleY)),
+    };
+    if (Array.isArray(space.quad)) {
+      scaled.quad = space.quad.map(([x, y]) => [
+        Math.round(x * scaleX),
+        Math.round(y * scaleY),
+      ]);
+    }
+    return scaled;
+  });
 }
 
 function redrawSetup() {
@@ -250,28 +426,49 @@ function redrawSetup() {
 
   canvas.width = lotPhoto.naturalWidth;
   canvas.height = lotPhoto.naturalHeight;
+  fitStage(setupStage, canvas.width, canvas.height);
   context.drawImage(lotPhoto, 0, 0);
 
-  if (reference) drawBox(reference, "rgb(255, 191, 31)", "STALL");
-  rows.forEach((row, index) => {
-    drawBox(row, "rgb(110, 176, 255)", `ROW ${index + 1}`);
-  });
-  previewSpaces.forEach((space, index) => {
-    const selected = step === 2 && index === selectedEditIndex;
-    drawBox(
-      space,
-      selected ? "rgb(255, 191, 31)" : "rgb(62, 224, 160)",
-      String(index + 1)
-    );
-
-    if (selected) {
-      const [x, y, width, height] = space;
-      drawHandle(x, y);
-      drawHandle(x + width, y);
-      drawHandle(x, y + height);
-      drawHandle(x + width, y + height);
+  if (step === 0) {
+    rows.forEach((row, index) => {
+      const quad = row.quad || rectToQuad(row);
+      drawQuad(quad, "rgb(110, 176, 255)", `ROW ${index + 1}`);
+    });
+    pendingPoints.forEach((point, index) => {
+      drawHandle(point.x, point.y);
+      context.fillStyle = "#f3efe4";
+      context.font = "18px 'IBM Plex Mono', monospace";
+      context.fillText(String(index + 1), point.x + 10, point.y - 8);
+    });
+    if (pendingPoints.length >= 2) {
+      drawQuad(
+        pendingPoints.map((point) => [point.x, point.y]),
+        "rgb(243, 239, 228)"
+      );
     }
-  });
+  }
+
+  if (step === 1) {
+    previewSpaces.forEach((space, index) => {
+      const selected = index === selectedEditIndex;
+      const quad = quadOf(space);
+      drawQuad(
+        quad,
+        selected ? "rgb(255, 191, 31)" : "rgb(62, 224, 160)",
+        String(space.id)
+      );
+      if (selected) {
+        quad.forEach(([x, y]) => drawHandle(x, y));
+      }
+    });
+    pendingPoints.forEach((point, index) => {
+      drawHandle(point.x, point.y);
+      context.fillStyle = "#f3efe4";
+      context.font = "18px 'IBM Plex Mono', monospace";
+      context.fillText(String(index + 1), point.x + 10, point.y - 8);
+    });
+  }
+
   if (drawing) drawBox(drawing, "rgb(243, 239, 228)");
   updateEditorChrome();
 }
@@ -287,22 +484,30 @@ function setStep(nextStep) {
     item.classList.toggle("is-active", index === step);
   });
   backBtn.disabled = step === 0 && !editingExisting;
-  undoBtn.hidden = step !== 1;
-  autoBtn.hidden = step !== 0;
-  nextBtn.classList.toggle("solid", step !== 0);
-  nextBtn.classList.toggle("ghost", step === 0);
-  canvas.style.pointerEvents = "auto";
-  if (step !== 2) selectedEditIndex = null;
+  nextBtn.classList.add("solid");
+  nextBtn.classList.remove("ghost");
+  canvas.style.pointerEvents = lotPhoto ? "auto" : "none";
+  if (step !== 1) selectedEditIndex = null;
   redrawSetup();
+  updateEditorChrome();
+}
+
+function capturePointer(event) {
+  try {
+    canvas.setPointerCapture(event.pointerId);
+  } catch (error) {
+    // Later pointer events still update the box when capture is unavailable.
+  }
 }
 
 function beginDraw(event) {
-  if (step === 2) {
+  if (!lotPhoto) return;
+  if (step === 1) {
     beginEdit(event);
     return;
   }
 
-  canvas.setPointerCapture(event.pointerId);
+  capturePointer(event);
   drawStart = canvasPoint(event);
   drawing = [drawStart.x, drawStart.y, 1, 1];
   redrawSetup();
@@ -312,15 +517,16 @@ function beginEdit(event) {
   const point = canvasPoint(event);
   const hit = hitTestStall(point);
 
-  canvas.setPointerCapture(event.pointerId);
+  capturePointer(event);
 
   if (hit) {
     selectedEditIndex = hit.index;
     editAction = hit.handle;
     editStart = point;
-    editOrigin = previewSpaces[hit.index].slice();
+    editOrigin = quadOf(previewSpaces[hit.index]);
     drawing = null;
     drawStart = null;
+    pendingPoints = [];
     canvas.style.cursor = editAction === "move" ? "grabbing" : cursorForHandle(editAction);
     redrawSetup();
     return;
@@ -337,22 +543,23 @@ function beginEdit(event) {
 function moveDraw(event) {
   const point = canvasPoint(event);
 
-  if (step === 2 && !drawStart && !editAction) {
+  if (step === 1 && !drawStart && (editAction === null || editAction === undefined)) {
     const hover = hitTestStall(point);
     canvas.style.cursor = hover ? cursorForHandle(hover.handle) : "crosshair";
   }
 
-  if (step === 2 && editAction && editOrigin) {
+  if (step === 1 && editAction !== null && editAction !== undefined && editOrigin) {
+    const dx = point.x - editStart.x;
+    const dy = point.y - editStart.y;
     if (editAction === "move") {
-      const moved = clampBox([
-        editOrigin[0] + (point.x - editStart.x),
-        editOrigin[1] + (point.y - editStart.y),
-        editOrigin[2],
-        editOrigin[3],
-      ]);
-      previewSpaces[selectedEditIndex] = moved;
+      applyQuad(
+        previewSpaces[selectedEditIndex],
+        clampQuad(translateQuad(editOrigin, dx, dy))
+      );
     } else {
-      previewSpaces[selectedEditIndex] = resizedBox(editOrigin, editAction, point);
+      const next = editOrigin.map((corner) => corner.slice());
+      next[editAction] = [point.x, point.y];
+      applyQuad(previewSpaces[selectedEditIndex], clampQuad(next));
     }
     redrawSetup();
     return;
@@ -363,8 +570,23 @@ function moveDraw(event) {
   redrawSetup();
 }
 
+function finishPendingQuad() {
+  const quad = pendingPoints.map((point) => [point.x, point.y]);
+  pendingPoints = [];
+  if (step === 0) {
+    rows.push({ quad });
+    rowCounts.push("");
+    previewSpaces = [];
+    return;
+  }
+  const space = { id: nextSpaceId() };
+  applyQuad(space, quad);
+  previewSpaces.push(space);
+  selectedEditIndex = previewSpaces.length - 1;
+}
+
 function endDraw(event) {
-  if (step === 2 && editAction) {
+  if (step === 1 && editAction !== null && editAction !== undefined) {
     editAction = null;
     editStart = null;
     editOrigin = null;
@@ -374,27 +596,46 @@ function endDraw(event) {
   }
 
   if (!drawStart) return;
-  const box = normalizeBox(drawStart, canvasPoint(event));
+  const point = clampPoint(canvasPoint(event));
+  const box = normalizeBox(drawStart, point);
   drawStart = null;
   drawing = null;
 
   if (box[2] < 12 || box[3] < 12) {
+    pendingPoints.push(point);
+    if (pendingPoints.length === 4) finishPendingQuad();
     redrawSetup();
     return;
   }
 
+  const clamped = clampBox(box);
+  const quad = rectToQuad(clamped);
   if (step === 0) {
-    reference = box;
+    rows.push({ quad });
+    rowCounts.push("");
     previewSpaces = [];
+    pendingPoints = [];
   } else if (step === 1) {
-    rows.push(box);
-    previewSpaces = [];
-  } else if (step === 2) {
-    previewSpaces.push(clampBox(box));
+    const space = { id: nextSpaceId() };
+    applyQuad(space, quad);
+    previewSpaces.push(space);
     selectedEditIndex = previewSpaces.length - 1;
+    pendingPoints = [];
   }
 
   redrawSetup();
+}
+
+function readRowCounts() {
+  return rows.map((row, index) => {
+    const input = document.getElementById(`row-count-${index}`);
+    const raw = input ? input.value : rowCounts[index];
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error(`Enter a positive whole number of spaces for row ${index + 1}.`);
+    }
+    return value;
+  });
 }
 
 async function goNext() {
@@ -402,46 +643,44 @@ async function goNext() {
     nextBtn.disabled = true;
 
     if (step === 0) {
-      if (!reference) throw new Error("Draw one parking stall first.");
+      if (!lotPhoto) throw new Error("Choose an image or video before marking rows.");
+      if (!rows.length) throw new Error("Draw at least one parking row.");
+      const counts = readRowCounts();
+      const payload = await fetchJSON("/api/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rows,
+          counts,
+          image_width: canvas.width,
+          image_height: canvas.height,
+        }),
+      });
+      previewSpaces = payload.spaces;
+      selectedEditIndex = null;
       setStep(1);
       return;
     }
 
-    if (step === 1) {
-      if (!rows.length) throw new Error("Draw at least one parking row.");
-      const payload = await fetchJSON("/api/preview", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reference, rows }),
-      });
-      previewSpaces = payload.spaces;
-      setStep(2);
-      return;
+    if (!previewSpaces.length) {
+      throw new Error("Add at least one parking space first.");
     }
 
-    if (step === 2) {
-      if (!previewSpaces.length) {
-        throw new Error("Add at least one stall first.");
-      }
+    await fetchJSON("/api/spaces", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        spaces: previewSpaces,
+        reference_width: lotPhoto.naturalWidth,
+        reference_height: lotPhoto.naturalHeight,
+        default_threshold: Number(edgeThresholdInput.value),
+      }),
+    });
 
-      await fetchJSON("/api/spaces", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          spaces: previewSpaces,
-          reference,
-          rows,
-        }),
-      });
-
-      editingExisting = false;
-      selectedEditIndex = null;
-      show("live");
-      livePill.textContent = "Starting";
-      livePill.className = "pill waiting";
-      await refreshLive();
-      return;
-    }
+    editingExisting = false;
+    selectedEditIndex = null;
+    show("live");
+    await refreshLive();
   } catch (error) {
     setupHelp.textContent = error.message;
   } finally {
@@ -451,41 +690,41 @@ async function goNext() {
 
 function goBack() {
   if (step === 1) {
-    rows = [];
-    previewSpaces = [];
-    setStep(0);
-    return;
-  }
-
-  if (step === 2) {
     selectedEditIndex = null;
-    previewSpaces = [];
     if (editingExisting) {
       editingExisting = false;
       show("live");
       refreshLive();
       return;
     }
-    setStep(rows.length ? 1 : 0);
+    previewSpaces = [];
+    pendingPoints = [];
+    setStep(0);
   }
 }
 
 function deleteSelectedStall() {
-  if (step !== 2 || selectedEditIndex == null) return;
+  if (step !== 1 || selectedEditIndex == null) return;
   previewSpaces.splice(selectedEditIndex, 1);
   selectedEditIndex = null;
   redrawSetup();
 }
 
+function duplicateSelected() {
+  if (step !== 1 || selectedEditIndex == null) return;
+  const source = previewSpaces[selectedEditIndex];
+  const copy = { id: nextSpaceId() };
+  applyQuad(copy, clampQuad(translateQuad(quadOf(source), 16, 16)));
+  if (source.threshold != null) copy.threshold = source.threshold;
+  previewSpaces.push(copy);
+  selectedEditIndex = previewSpaces.length - 1;
+  redrawSetup();
+}
+
 function nudgeSelected(dx, dy) {
-  if (step !== 2 || selectedEditIndex == null) return;
-  const box = previewSpaces[selectedEditIndex];
-  previewSpaces[selectedEditIndex] = clampBox([
-    box[0] + dx,
-    box[1] + dy,
-    box[2],
-    box[3],
-  ]);
+  if (step !== 1 || selectedEditIndex == null) return;
+  const space = previewSpaces[selectedEditIndex];
+  applyQuad(space, clampQuad(translateQuad(quadOf(space), dx, dy)));
   redrawSetup();
 }
 
@@ -493,59 +732,96 @@ async function editCurrentStalls() {
   try {
     const payload = await fetchJSON("/api/spaces");
     if (!payload.spaces || !payload.spaces.length) {
-      throw new Error("No saved stalls to edit yet.");
+      throw new Error("No saved spaces to edit yet.");
     }
 
-    previewSpaces = payload.spaces;
-    reference = null;
+    previewSpaces = scaleSpacesToPhoto(
+      payload.spaces,
+      payload.reference_width,
+      payload.reference_height
+    );
     rows = [];
+    rowCounts = [];
     selectedEditIndex = null;
     editingExisting = true;
     show("setup");
-    setStep(2);
-    setupHelp.textContent = `Editing ${payload.count} stalls. Drag to move, pull a corner to resize, then start monitoring.`;
+    setStep(1);
+    setupHelp.textContent = `Editing ${payload.count} spaces. Drag to move, duplicate one onto another row, then start monitoring.`;
   } catch (error) {
     suggestion.textContent = error.message;
   }
 }
 
 function undoRow() {
+  if (pendingPoints.length) {
+    pendingPoints.pop();
+    redrawSetup();
+    return;
+  }
   rows.pop();
+  rowCounts.pop();
   previewSpaces = [];
   redrawSetup();
 }
 
+function setDetectBusy(busy) {
+  autoBtn.disabled = busy;
+  autoLiveBtn.disabled = busy;
+  aiBtn.disabled = busy;
+  aiLiveBtn.disabled = busy;
+}
+
 async function autoDetect() {
+  return detectStalls("auto");
+}
+
+async function aiDetect() {
+  return detectStalls("ai");
+}
+
+async function detectStalls(kind) {
   const fromLive = liveView.hidden === false;
+  const usingAi = kind === "ai";
   try {
-    autoBtn.disabled = true;
-    autoLiveBtn.disabled = true;
+    setDetectBusy(true);
     show("setup");
     setStep(0);
-    setupHelp.textContent = "Scanning the lot photo for painted stalls…";
+    setupHelp.textContent = usingAi
+      ? "Asking Groq to mark painted stalls…"
+      : "Scanning the lot photo for painted stalls…";
 
-    const payload = await fetchJSON("/api/autodetect", {
+    const payload = await fetchJSON(usingAi ? "/api/ai-detect" : "/api/autodetect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: usingAi
+        ? JSON.stringify({ api_key: groqKeyInput.value.trim() })
+        : "{}",
     });
 
     previewSpaces = payload.spaces;
-    reference = null;
     rows = [];
+    rowCounts = [];
+    pendingPoints = [];
     selectedEditIndex = null;
     editingExisting = fromLive;
     show("setup");
-    setStep(2);
-    setupHelp.textContent = `Found ${payload.count} stalls. Drag to move, pull a corner to resize, or draw a new box.`;
+    setStep(1);
+    setupHelp.textContent = `Found ${payload.count} stalls. Delete any box that is not a parking space, then save.`;
+    if (usingAi) markSavedApiKey(payload.has_ai_key);
   } catch (error) {
     show("setup");
     setStep(0);
     setupHelp.textContent = error.message;
+    drawHint.textContent = "Draw each parking row instead";
   } finally {
-    autoBtn.disabled = false;
-    autoLiveBtn.disabled = false;
+    setDetectBusy(false);
   }
+}
+
+function markSavedApiKey(saved) {
+  if (!saved) return;
+  groqKeyInput.value = "";
+  groqKeyInput.placeholder = "Saved on this computer";
 }
 
 function setLiveStatus(kind, label) {
@@ -553,150 +829,322 @@ function setLiveStatus(kind, label) {
   livePill.textContent = label;
 }
 
-function formatTime(iso) {
-  if (!iso) return "Waiting for the first scan";
+function fileName(path) {
+  if (!path) return "No file";
+  const parts = String(path).split(/[/\\]/);
+  return parts[parts.length - 1] || "No file";
+}
+
+function describeSource(state) {
+  if (!state || state.source_type == null) return "No input selected";
+  if (state.source_type === "camera") return "Camera unavailable";
+  if (state.source_type === "image") return `Image · ${fileName(state.input_path)}`;
+  if (state.source_type === "video") {
+    const mode = state.replay ? "Video replay" : "Video";
+    return `${mode} · ${fileName(state.input_path)}`;
+  }
+  return "No input selected";
+}
+
+function applySourceLabel(state) {
+  const label = describeSource(state);
+  sourcePill.textContent = state?.source_type === "camera" ? "Camera" : label.split(" · ")[0];
+  sourceLine.textContent = label;
+  inputKind.textContent = state?.camera_available
+    ? label
+    : `${label}. A camera is not required.`;
+}
+
+function formatObserved(iso, state) {
+  if (!iso) return "No observation yet";
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "Updated just now";
-  return `Updated ${date.toLocaleTimeString([], {
+  if (Number.isNaN(date.getTime())) return "No observation yet";
+  const clockText = date.toLocaleTimeString([], {
     hour: "numeric",
     minute: "2-digit",
     second: "2-digit",
-  })}`;
+  });
+  const processing = state?.processing_state;
+  if (processing === "stopped" || processing === "completed" || processing === "error") {
+    return `Last observed ${clockText}`;
+  }
+  return `Observed ${clockText}`;
 }
 
-function firstOpenStall(spaces) {
-  return spaces.find((space) => space.status === "Open") || null;
+function cleanStatus(status) {
+  if (KNOWN_STATUSES.has(status)) return status;
+  if (status === "Open") return "AVAILABLE";
+  if (status === "Occupied") return "OCCUPIED";
+  return "UNKNOWN";
+}
+
+function displayCount(value) {
+  if (value == null || value === "") return "—";
+  const number = Number(value);
+  return Number.isFinite(number) ? String(number) : "—";
+}
+
+function countsFromStatus(status) {
+  const spaces = status?.spaces;
+  if (!Array.isArray(spaces) || spaces.length === 0) {
+    return {
+      available: status ? status.available : null,
+      occupied: status ? status.occupied : null,
+      unknown: status ? status.unknown : null,
+      total: status ? status.total : null,
+    };
+  }
+
+  const counts = { available: 0, occupied: 0, unknown: 0, total: spaces.length };
+  spaces.forEach((space) => {
+    const name = cleanStatus(space.status);
+    if (name === "AVAILABLE") counts.available += 1;
+    else if (name === "OCCUPIED") counts.occupied += 1;
+    else counts.unknown += 1;
+  });
+  return counts;
+}
+
+function firstAvailable(spaces) {
+  return spaces.find((space) => cleanStatus(space.status) === "AVAILABLE") || null;
+}
+
+function prettyStatus(status) {
+  const name = cleanStatus(status);
+  if (name === "AVAILABLE") return "Available";
+  if (name === "OCCUPIED") return "Occupied";
+  return "Unknown";
+}
+
+function selectStall(spaceId, status) {
+  selectedStall = Number(spaceId);
+  if (status) {
+    renderOverlay(status);
+    renderBoard(status, true);
+  }
 }
 
 function renderOverlay(status) {
-  const width = status.frame_width || 1100;
-  const height = status.frame_height || 720;
-  const suggested = firstOpenStall(status.spaces || []);
+  const width = status.frame_width || lotPhoto?.naturalWidth || 1100;
+  const height = status.frame_height || lotPhoto?.naturalHeight || 720;
+  const spaces = status.spaces || [];
+  const suggested = firstAvailable(spaces);
+  fitStage(liveStage, width, height);
   lotOverlay.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  lotOverlay.innerHTML = (status.spaces || [])
-    .map((space) => {
-      const kind = (space.status || "unknown").toLowerCase();
-      const isSuggested = suggested && suggested.id === space.id;
-      return `
-        <g class="${isSuggested ? "is-suggested" : ""}" data-space="${space.id}">
-          <rect
-            class="stall-hit ${kind}${isSuggested ? " is-suggested" : ""}"
-            x="${space.x}" y="${space.y}" width="${space.w}" height="${space.h}"
-            rx="6"
-          ></rect>
-          <text class="stall-label" x="${space.x + 8}" y="${space.y + 22}">${
-            space.id
-          }</text>
-        </g>
-      `;
-    })
-    .join("");
+  lotOverlay.replaceChildren();
 
-  lotOverlay.querySelectorAll("[data-space]").forEach((node) => {
-    node.addEventListener("click", () => {
-      selectedStall = Number(node.getAttribute("data-space"));
-      renderBoard(lastStatus);
+  spaces.forEach((space) => {
+    const statusName = cleanStatus(space.status);
+    const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    const suggestedSpace = suggested && Number(suggested.id) === Number(space.id);
+    const selected = selectedStall === Number(space.id);
+    if (suggestedSpace) group.classList.add("is-suggested");
+    if (selected) group.classList.add("is-selected");
+    group.dataset.space = String(space.id);
+
+    const mark = [statusName.toLowerCase()];
+    if (suggestedSpace) mark.push("is-suggested");
+    if (selected) mark.push("is-selected");
+
+    const quad = Array.isArray(space.quad) && space.quad.length === 4
+      ? space.quad
+      : rectToQuad([space.x, space.y, space.w, space.h]);
+    const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+    polygon.setAttribute("class", `stall-hit ${mark.join(" ")}`);
+    polygon.setAttribute(
+      "points",
+      quad.map((point) => `${point[0]},${point[1]}`).join(" ")
+    );
+
+    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    title.textContent = `Space ${space.id}: ${prettyStatus(statusName)}`;
+
+    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    text.setAttribute("class", "stall-label");
+    text.setAttribute("x", Number(quad[0][0]) + 6);
+    text.setAttribute("y", Number(quad[0][1]) + 16);
+    text.textContent = String(space.id);
+
+    group.append(title, polygon, text);
+    group.addEventListener("click", () => {
+      selectStall(space.id, status);
     });
+    lotOverlay.appendChild(group);
   });
 }
 
-function renderBoard(status) {
+function renderBoard(status, scrollSelected = false) {
+  stallBoard.replaceChildren();
   if (!status) return;
 
-  const suggested = firstOpenStall(status.spaces || []);
-  const spaces = (status.spaces || []).filter((space) => {
-    if (currentFilter === "all") return true;
-    return space.status === currentFilter;
-  });
+  const spaces = (status.spaces || [])
+    .map((space) => ({ ...space, status: cleanStatus(space.status) }))
+    .filter((space) => currentFilter === "all" || space.status === currentFilter);
+  const suggested = firstAvailable(status.spaces || []);
 
-  stallBoard.innerHTML = spaces
-    .map((space) => {
-      const isSuggested = suggested && suggested.id === space.id;
-      const hint = isSuggested ? "closest open" : space.status === "Open" ? "pull in" : "in use";
-      const selected = selectedStall === space.id ? " is-suggested" : "";
-      return `
-        <li class="${isSuggested ? "is-suggested" : ""}${selected}" data-space="${space.id}">
-          <span class="stall-no">${pad(space.id)}</span>
-          <span class="stall-state ${space.status.toLowerCase()}">${space.status}</span>
-          <span class="stall-hint">${hint}</span>
-        </li>
-      `;
-    })
-    .join("");
+  if (!spaces.length) {
+    const empty = document.createElement("li");
+    empty.className = "stall-empty";
+    empty.textContent = currentFilter === "all" ? "No spaces to show yet." : "No spaces match this filter.";
+    stallBoard.appendChild(empty);
+    return;
+  }
+
+  spaces.forEach((space) => {
+    const item = document.createElement("li");
+    const suggestedSpace = suggested && Number(suggested.id) === Number(space.id);
+    const selected = selectedStall === Number(space.id);
+    if (suggestedSpace) item.classList.add("is-suggested");
+    if (selected) item.classList.add("is-selected");
+
+    const number = document.createElement("span");
+    number.className = "stall-no";
+    number.textContent = pad(space.id);
+
+    const state = document.createElement("span");
+    state.className = `stall-state ${space.status.toLowerCase()}`;
+    state.textContent = prettyStatus(space.status);
+
+    const hint = document.createElement("span");
+    hint.className = "stall-hint";
+    hint.textContent = suggestedSpace ? "Park here" : "";
+
+    item.append(number, state, hint);
+    item.addEventListener("click", () => selectStall(space.id, lastStatus));
+    stallBoard.appendChild(item);
+    if (selected && scrollSelected) item.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function lotHeading(state) {
+  const processing = state?.processing_state;
+  if (processing === "snapshot") return "Static snapshot";
+  if (processing === "completed") return "Final video results";
+  if (processing === "stopped") return "Stopped video results";
+  if (processing === "error") return "Results unavailable";
+  if (processing === "running" && state.replay) return "Video replay";
+  if (processing === "running") return "Video processing";
+  return "Parking lot";
+}
+
+function suggestionFor(status, state) {
+  const processing = state?.processing_state;
+  if (processing === "error") {
+    return state.error || status?.error || "Processing failed.";
+  }
+
+  const spaces = status?.spaces || [];
+  const openStall = firstAvailable(spaces);
+  if (processing === "snapshot") {
+    const extra = openStall ? ` Space ${pad(openStall.id)} is available.` : "";
+    return `Static snapshot from an image. This is not a live feed.${extra}`;
+  }
+  if (processing === "stopped") {
+    return "Video processing is stopped. These are the last results.";
+  }
+  if (processing === "completed") {
+    return "The video finished. These are the final results.";
+  }
+  if (processing === "running" && state.replay) {
+    return openStall
+      ? `Replay running. Space ${pad(openStall.id)} is available.`
+      : "Replay running. Spaces stay unknown until the result is stable.";
+  }
+  if (processing === "running") {
+    if (status && status.total > 0 && status.unknown === status.total) {
+      return "Processing the video. Spaces stay unknown until the result is stable.";
+    }
+    if (openStall) return `Processing the video. Space ${pad(openStall.id)} is available.`;
+    if (status && status.available === 0 && status.total > 0) {
+      return "Processing the video. No space is marked available.";
+    }
+    return "Processing the video.";
+  }
+  return "Choose an image or video to begin.";
 }
 
 function renderLive(status, state) {
+  const counts = countsFromStatus(status);
+  if (status) status = { ...status, ...counts };
   lastStatus = status;
-  const available = status?.available ?? 0;
-  const total = status?.total ?? 0;
-  const ratio = total ? available / total : 0;
+  const available = counts.available;
+  const occupied = counts.occupied;
+  const unknown = counts.unknown;
+  const total = Number(counts.total);
+  const availableNumber = Number(available);
+  const ratio =
+    Number.isFinite(total) && total > 0 && Number.isFinite(availableNumber)
+      ? availableNumber / total
+      : 0;
 
-  availableCount.textContent = available;
-  totalCount.textContent = total;
+  availableCount.textContent = displayCount(available);
+  occupiedCount.textContent = displayCount(occupied);
+  unknownCount.textContent = displayCount(unknown);
   ringFill.style.strokeDasharray = String(RING_LENGTH);
   ringFill.style.strokeDashoffset = String(RING_LENGTH * (1 - ratio));
-  updatedAt.textContent = formatTime(status?.updated_at);
-
-  const openStall = firstOpenStall(status?.spaces || []);
-  if (!state?.detector_running) {
-    suggestion.textContent = "The camera feed is starting. Stall lights appear after the first scan.";
-    setLiveStatus("waiting", "Starting");
-  } else if (openStall) {
-    suggestion.textContent = `Try stall ${pad(openStall.id)} — closest open space.`;
-    setLiveStatus("live", "Live");
-  } else if (total) {
-    suggestion.textContent = "Lot is full right now. Watch the board for the next opening.";
-    setLiveStatus("live", "Live");
+  if (Number.isFinite(total) && total > 0 && Number.isFinite(availableNumber)) {
+    openPercent.textContent = `${Math.round(ratio * 100)}%`;
+    capacityLine.textContent = `${availableNumber} of ${total} spaces open`;
   } else {
-    suggestion.textContent = "Waiting for the first scan.";
-    setLiveStatus("waiting", "Scanning");
+    openPercent.textContent = "—";
+    capacityLine.textContent = "No spaces yet";
   }
+  updatedAt.textContent = formatObserved(status?.observed_at, state);
+  lotTitle.textContent = lotHeading(state);
+  applySourceLabel(state);
+  suggestion.textContent = suggestionFor(status, state);
+  stopBtn.hidden = !(state?.source_type === "video" && state?.processing_state === "running");
 
-  const imageStamp = status?.updated_at || Date.now();
+  const processing = state?.processing_state;
+  if (processing === "snapshot") setLiveStatus("snapshot", "Snapshot");
+  else if (processing === "running" && state.replay) setLiveStatus("replay", "Replay");
+  else if (processing === "running") setLiveStatus("running", "Running");
+  else if (processing === "stopped") setLiveStatus("stopped", "Stopped");
+  else if (processing === "completed") setLiveStatus("completed", "Final");
+  else if (processing === "error") setLiveStatus("error", "Error");
+  else setLiveStatus("waiting", "Waiting");
+
+  const imageStamp = status?.observed_at || status?.published_at || "none";
   const liveSrc = state?.has_live_image
     ? `/lot_live.jpg?t=${encodeURIComponent(imageStamp)}`
     : `/lot_frame.jpg?t=${encodeURIComponent(imageStamp)}`;
-
-  if (!lotImage.src.includes(String(imageStamp))) {
-    lotImage.src = liveSrc;
+  if (state?.has_live_image || state?.has_frame) {
+    if (!lotImage.src.includes(encodeURIComponent(imageStamp))) {
+      lotImage.src = liveSrc;
+    }
   }
 
-  if (status) renderOverlay(status);
+  if (status && Array.isArray(status.spaces)) renderOverlay(status);
   renderBoard(status);
 }
 
 async function refreshLive() {
   try {
     const state = await fetchJSON("/api/state");
-    if (!setupView.hidden) {
-      return;
-    }
-    if (!state.has_video) {
-      setLiveStatus("offline", "No video");
-      suggestion.textContent = "parking_video.mp4 is missing from the data folder.";
-      return;
-    }
+    applySourceLabel(state);
+    if (!setupView.hidden) return;
 
     if (!state.has_spaces) {
       show("setup");
+      setStep(0);
       return;
     }
 
     show("live");
     let status = null;
     if (state.has_status) {
-      status = await fetchJSON("/status.json");
+      status = await fetchJSON(`/status.json?t=${Date.now()}`);
     }
     renderLive(status, state);
   } catch (error) {
     setLiveStatus("offline", "Offline");
-    suggestion.textContent = error.message;
+    suggestion.textContent = `Connection failed. ${error.message}`;
   }
 }
 
 async function resetLot() {
   const confirmed = window.confirm(
-    "Recalibrate the lot? This clears saved stall boxes so you can mark them again."
+    "Recalibrate the lot? This clears saved space boxes so you can mark them again."
   );
   if (!confirmed) return;
 
@@ -706,17 +1154,108 @@ async function resetLot() {
     body: "{}",
   });
 
-  reference = null;
   rows = [];
+  rowCounts = [];
+  pendingPoints = [];
   previewSpaces = [];
   selectedEditIndex = null;
   editingExisting = false;
   lastStatus = null;
-  stallBoard.innerHTML = "";
-  lotOverlay.innerHTML = "";
+  stallBoard.replaceChildren();
+  lotOverlay.replaceChildren();
+  availableCount.textContent = "—";
+  occupiedCount.textContent = "—";
+  unknownCount.textContent = "—";
   show("setup");
   setStep(0);
   redrawSetup();
+}
+
+async function useSelectedInput(event) {
+  event.preventDefault();
+  inputError.textContent = "";
+  useInputBtn.disabled = true;
+  try {
+    const state = await fetchJSON("/api/input", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: inputPath.value.trim(),
+        replay: replayToggle.checked,
+        edge_threshold: Number(edgeThresholdInput.value),
+        stable_frames: Number(stableFramesInput.value),
+      }),
+    });
+    applyStateToForm(state);
+    applySourceLabel(state);
+    if (state.error) {
+      inputError.textContent = state.error;
+      setLiveStatus("error", "Error");
+      show("setup");
+      return;
+    }
+    if (state.has_frame) {
+      lotPhoto = await loadLotPhoto();
+      redrawSetup();
+    }
+    if (state.has_spaces && state.processing_state !== "idle") {
+      show("live");
+      await refreshLive();
+      return;
+    }
+    show("setup");
+    setStep(0);
+    setupHelp.textContent = "File ready. Click the four corners of each parking row.";
+  } catch (error) {
+    inputError.textContent = error.message;
+  } finally {
+    useInputBtn.disabled = false;
+  }
+}
+
+function applyStateToForm(state) {
+  if (!state) return;
+  if (state.input_path) inputPath.value = state.input_path;
+  replayToggle.checked = Boolean(state.replay_enabled);
+  if (state.edge_threshold != null) edgeThresholdInput.value = state.edge_threshold;
+  if (state.stable_frames != null) stableFramesInput.value = state.stable_frames;
+  inputError.textContent = state.error || "";
+  if (state.has_ai_key) markSavedApiKey(true);
+}
+
+function fillInputList(inputs) {
+  inputList.replaceChildren();
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = "Files in data/";
+  inputList.appendChild(blank);
+  (inputs || []).forEach((item) => {
+    const option = document.createElement("option");
+    option.value = item.path;
+    option.textContent = `${item.name} (${item.source_type})`;
+    inputList.appendChild(option);
+  });
+}
+
+function showInputSetup() {
+  show("setup");
+  setStep(0);
+  setupHelp.textContent =
+    "Choose a local image or video. Drawing a row does not require a camera.";
+}
+
+async function stopVideo() {
+  try {
+    await fetchJSON("/api/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    await refreshLive();
+  } catch (error) {
+    setLiveStatus("offline", "Offline");
+    suggestion.textContent = `Connection failed. ${error.message}`;
+  }
 }
 
 document.querySelectorAll(".filter").forEach((button) => {
@@ -729,6 +1268,23 @@ document.querySelectorAll(".filter").forEach((button) => {
   });
 });
 
+spaceThreshold.addEventListener("input", () => {
+  if (step !== 1 || selectedEditIndex == null) return;
+  const raw = spaceThreshold.value.trim();
+  if (raw === "") {
+    delete previewSpaces[selectedEditIndex].threshold;
+    return;
+  }
+  const value = Number(raw);
+  if (Number.isFinite(value) && value >= 0 && value <= 1) {
+    previewSpaces[selectedEditIndex].threshold = value;
+  }
+});
+
+inputList.addEventListener("change", () => {
+  if (inputList.value) inputPath.value = inputList.value;
+});
+
 canvas.addEventListener("pointerdown", beginDraw);
 canvas.addEventListener("pointermove", moveDraw);
 canvas.addEventListener("pointerup", endDraw);
@@ -737,13 +1293,20 @@ nextBtn.addEventListener("click", goNext);
 backBtn.addEventListener("click", goBack);
 undoBtn.addEventListener("click", undoRow);
 deleteBtn.addEventListener("click", deleteSelectedStall);
+duplicateBtn.addEventListener("click", duplicateSelected);
 autoBtn.addEventListener("click", autoDetect);
 autoLiveBtn.addEventListener("click", autoDetect);
+aiBtn.addEventListener("click", aiDetect);
+aiLiveBtn.addEventListener("click", aiDetect);
 editLiveBtn.addEventListener("click", editCurrentStalls);
 resetBtn.addEventListener("click", resetLot);
+stopBtn.addEventListener("click", stopVideo);
+changeInputBtn.addEventListener("click", showInputSetup);
+inputForm.addEventListener("submit", useSelectedInput);
 
 document.addEventListener("keydown", (event) => {
-  if (step !== 2) return;
+  if (event.target.matches("input, textarea, select")) return;
+  if (step !== 1) return;
   if (event.key === "Backspace" || event.key === "Delete") {
     event.preventDefault();
     deleteSelectedStall();
@@ -776,18 +1339,37 @@ async function start() {
   setStep(0);
 
   try {
-    lotPhoto = await loadLotPhoto();
-    redrawSetup();
-
     const state = await fetchJSON("/api/state");
-    if (state.has_spaces) {
-      show("live");
-      await refreshLive();
+    applyStateToForm(state);
+    applySourceLabel(state);
+    const inputs = await fetchJSON("/api/inputs");
+    fillInputList(inputs.inputs);
+
+    if (state.has_frame) {
+      try {
+        lotPhoto = await loadLotPhoto();
+        redrawSetup();
+      } catch (error) {
+        setupHelp.textContent = error.message;
+      }
     }
 
-    pollTimer = setInterval(refreshLive, 900);
+    const visibleResult = ["snapshot", "running", "stopped", "completed", "error"].includes(
+      state.processing_state
+    );
+    if (state.has_spaces && visibleResult && (state.processing_state !== "error" || state.has_status)) {
+      show("live");
+      await refreshLive();
+    } else if (state.error) {
+      inputError.textContent = state.error;
+      setLiveStatus("error", "Error");
+    }
+
+    pollTimer = setInterval(refreshLive, POLL_MS);
   } catch (error) {
     setupHelp.textContent = error.message;
+    setLiveStatus("offline", "Offline");
+    suggestion.textContent = `Connection failed. ${error.message}`;
   }
 }
 
