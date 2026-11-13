@@ -40,6 +40,7 @@ from parkline.spaces import (
 )
 from parkline.vision import (
     MISSING_KEY_MESSAGE,
+    _http_error_message,
     detect_spaces_with_ai,
     spaces_from_model_payload,
 )
@@ -366,7 +367,7 @@ class DetectionTests(unittest.TestCase):
         lot = synthetic_lot_with_grass()
         matrix = cv2.getRotationMatrix2D((320, 180), 16, 1.0)
         rotated = cv2.warpAffine(lot, matrix, (640, 360), borderValue=(45, 45, 45))
-        spaces = auto_detect_spaces(rotated)
+        spaces = auto_detect_spaces(rotated, layout="angled")
         self.assertGreaterEqual(len(spaces), 6)
         for x, _y, width, _height in spaces:
             self.assertLess(x + width, 560)
@@ -790,6 +791,21 @@ class PublisherTests(unittest.TestCase):
 
 
 class VisionTests(unittest.TestCase):
+    def test_network_blocks_are_not_reported_as_bad_keys(self):
+        class FakeError:
+            def __init__(self, code, body):
+                self.code = code
+                self._body = body.encode("utf-8")
+
+            def read(self):
+                return self._body
+
+        message = _http_error_message(
+            FakeError(403, '{"error":{"message":"Access denied. Please check your network settings."}}')
+        )
+        self.assertIn("network", message.lower())
+        self.assertNotIn("rejected", message.lower())
+
     def test_dotenv_exports_missing_variables(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, ".env")
@@ -804,6 +820,120 @@ class VisionTests(unittest.TestCase):
             config.load_dotenv(path)
             self.assertEqual(os.environ.get("PARKLINE_DOTENV_TEST"), "already-set")
             os.environ.pop("PARKLINE_DOTENV_TEST", None)
+
+    def test_angled_ai_rows_keep_parallelograms(self):
+        spaces = spaces_from_model_payload(
+            {
+                "rows": [
+                    {
+                        "quad": [[10, 10], [100, 20], [90, 50], [0, 40]],
+                        "count": 3,
+                    }
+                ]
+            },
+            120,
+            80,
+            layout="angled",
+        )
+        self.assertEqual(len(spaces), 3)
+        self.assertEqual(spaces[0]["quad"][0], [10, 10])
+        self.assertEqual(spaces[2]["quad"][1], [100, 20])
+        self.assertTrue(spaces[0]["quad"][0][1] < spaces[0]["quad"][1][1])
+
+    def test_collapsed_ai_rows_are_skipped(self):
+        spaces = spaces_from_model_payload(
+            {
+                "rows": [
+                    {
+                        "quad": [[10, 10], [100, 20], [90, 50], [0, 40]],
+                        "count": 3,
+                    },
+                    {
+                        "quad": [[40, 40], [40, 40], [40, 40], [40, 40]],
+                        "count": 4,
+                    },
+                    {
+                        "quad": [[10, 10], [100, 10], [10, 10], [100, 10]],
+                        "count": 2,
+                    },
+                ]
+            },
+            120,
+            80,
+            layout="angled",
+        )
+        self.assertEqual(len(spaces), 3)
+        self.assertEqual(spaces[0]["quad"][0], [10, 10])
+
+    def test_unknown_layout_uses_straight_boxes(self):
+        spaces = spaces_from_model_payload(
+            {
+                "rows": [
+                    {
+                        "quad": [[10, 10], [100, 20], [90, 50], [0, 40]],
+                        "count": 3,
+                    }
+                ]
+            },
+            120,
+            80,
+            layout="diagonal",
+        )
+        self.assertEqual(len(spaces), 3)
+        xs = {point[0] for point in spaces[0]["quad"]}
+        ys = {point[1] for point in spaces[0]["quad"]}
+        self.assertEqual(len(xs), 2)
+        self.assertEqual(len(ys), 2)
+
+    def test_straight_layout_flattens_parallelograms(self):
+        spaces = spaces_from_model_payload(
+            {
+                "rows": [
+                    {
+                        "quad": [[10, 10], [100, 20], [90, 50], [0, 40]],
+                        "count": 3,
+                    }
+                ]
+            },
+            120,
+            80,
+            layout="straight",
+        )
+        self.assertEqual(len(spaces), 3)
+        for space in spaces:
+            xs = {point[0] for point in space["quad"]}
+            ys = {point[1] for point in space["quad"]}
+            self.assertEqual(len(xs), 2)
+            self.assertEqual(len(ys), 2)
+
+    def test_wide_ai_rows_are_split_to_typical_stall_width(self):
+        spaces = spaces_from_model_payload(
+            {
+                "rows": [
+                    {
+                        "quad": [[0, 0], [230, 0], [230, 50], [0, 50]],
+                        "count": 2,
+                    }
+                ]
+            },
+            400,
+            200,
+        )
+        self.assertEqual(len(spaces), 3)
+        self.assertTrue(all(70 <= space["w"] <= 90 for space in spaces))
+
+    def test_bare_row_array_is_accepted(self):
+        spaces = spaces_from_model_payload(
+            [
+                {
+                    "quad": [[0, 0], [90, 0], [90, 20], [0, 20]],
+                    "count": 3,
+                }
+            ],
+            120,
+            80,
+        )
+        self.assertEqual(len(spaces), 3)
 
     def test_row_payload_is_split_into_stalls(self):
         spaces = spaces_from_model_payload(
@@ -878,6 +1008,44 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(len(spaces), 2)
         self.assertEqual(captured["body"]["response_format"], {"type": "json_object"})
         self.assertTrue(captured["body"]["model"])
+        self.assertIn("rectangle", captured["body"]["messages"][0]["content"].lower())
+
+    def test_ai_detect_uses_the_angled_prompt(self):
+        captured = {}
+
+        def fake_groq(_key, body):
+            captured["body"] = body
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "rows": [
+                                        {
+                                            "quad": [[10, 10], [70, 18], [66, 36], [6, 28]],
+                                            "count": 2,
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        spaces = detect_spaces_with_ai(
+            flat_frame(80),
+            api_key="gsk_test",
+            requester=fake_groq,
+            layout="angled",
+        )
+        self.assertEqual(len(spaces), 2)
+        prompt = captured["body"]["messages"][0]["content"].lower()
+        self.assertIn("parallelogram", prompt)
+        self.assertNotIn("axis-aligned rectangles, not parallelograms", prompt)
+        self.assertEqual(spaces[0]["quad"][0], [10, 10])
+        self.assertEqual(spaces[-1]["quad"][1], [70, 18])
 
 
 class ServerTests(unittest.TestCase):
@@ -980,9 +1148,12 @@ class ServerTests(unittest.TestCase):
             thread.start()
             try:
                 missing_status, missing = request(port, "POST", "/api/ai-detect", {})
-                with unittest.mock.patch(
-                    "parkline.server.detect_spaces_with_ai",
-                    return_value=[
+                captured = {}
+
+                def fake_ai(frame, api_key=None, layout="straight"):
+                    captured["layout"] = layout
+                    captured["api_key"] = api_key
+                    return [
                         {
                             "id": 1,
                             "x": 8,
@@ -991,13 +1162,17 @@ class ServerTests(unittest.TestCase):
                             "h": 16,
                             "quad": [[8, 8], [28, 8], [28, 24], [8, 24]],
                         }
-                    ],
+                    ]
+
+                with unittest.mock.patch(
+                    "parkline.server.detect_spaces_with_ai",
+                    side_effect=fake_ai,
                 ):
                     ok_status, payload = request(
                         port,
                         "POST",
                         "/api/ai-detect",
-                        {"api_key": "gsk_test"},
+                        {"api_key": "gsk_test", "layout": "angled"},
                     )
             finally:
                 httpd.shutdown()
@@ -1008,7 +1183,10 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(ok_status, 200)
             self.assertEqual(payload["count"], 1)
             self.assertTrue(payload["has_ai_key"])
+            self.assertEqual(payload["lot_layout"], "angled")
+            self.assertEqual(captured["layout"], "angled")
             self.assertEqual(config.load_settings()["groq_api_key"], "gsk_test")
+            self.assertEqual(config.load_settings()["lot_layout"], "angled")
             server.shutdown(None)
 
     def test_settings_survive_a_reload(self):
