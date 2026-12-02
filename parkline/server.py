@@ -29,7 +29,10 @@ from parkline.inputs import (
 from parkline.publish import LatestPublisher
 from parkline.spaces import (
     document_from_request,
+    load_remembered_document,
     load_space_document,
+    remember_stalls,
+    remembered_spaces_for_frame,
     save_space_document,
     space_from_raw,
     split_rows_into_spaces,
@@ -90,6 +93,7 @@ class Session:
         self.stable_frames = config.DEFAULT_STABLE_FRAMES
         self.frame_width = None
         self.frame_height = None
+        self.loaded_input_path = None
 
     def update(self, **kwargs):
         with self.lock:
@@ -200,6 +204,7 @@ def current_state():
             "has_status": os.path.exists(config.STATUS_PATH),
             "has_frame": os.path.exists(config.FRAME_PATH),
             "has_ai_key": has_api_key(),
+            "has_remembered_stalls": load_remembered_document(session.input_path) is not None,
             "lot_layout": config.load_settings().get("lot_layout")
             or config.DEFAULT_LOT_LAYOUT,
         }
@@ -256,6 +261,23 @@ def _remember_input_failure(path, message, source_type):
     _publish_input_error(message, source_type)
 
 
+def _same_path(left, right):
+    if not left or not right:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(
+            os.path.abspath(right)
+        )
+    except OSError:
+        return False
+
+
+def _discard_saved_stalls():
+    for path in (config.SPACES_PATH, config.STATUS_PATH, config.LIVE_PATH):
+        if os.path.exists(path):
+            os.remove(path)
+
+
 def apply_input(
     path,
     replay=False,
@@ -274,6 +296,7 @@ def apply_input(
 
     threshold, frames = _check_numbers(edge_threshold, stable_frames)
     replay = bool(replay)
+    previous_input = session.loaded_input_path
     stop_detector()
 
     if is_camera_request(path):
@@ -342,15 +365,20 @@ def apply_input(
             "stable_frames": frames,
         }
     )
-    document = load_space_document(config.SPACES_PATH)
-    if document is not None:
-        document = infer_reference_document(
-            document,
-            frame,
-            config.FRAME_PATH,
-            config.SPACES_PATH,
-            threshold,
-        )
+    input_changed = bool(previous_input) and not _same_path(previous_input, resolved)
+    if input_changed:
+        _discard_saved_stalls()
+        document = None
+    else:
+        document = load_space_document(config.SPACES_PATH)
+        if document is not None:
+            document = infer_reference_document(
+                document,
+                frame,
+                config.FRAME_PATH,
+                config.SPACES_PATH,
+                threshold,
+            )
     cache_reference_frame(frame)
     session.update(
         source_type=kind,
@@ -358,6 +386,7 @@ def apply_input(
         frame_height=int(frame.shape[0]),
         error=None,
         replay=replay,
+        loaded_input_path=resolved,
     )
     if not start_processing or document is None:
         session.update(processing_state="idle")
@@ -447,9 +476,7 @@ def request_stop():
 
 def reset_spaces():
     stop_detector()
-    for path in (config.SPACES_PATH, config.STATUS_PATH, config.LIVE_PATH):
-        if os.path.exists(path):
-            os.remove(path)
+    _discard_saved_stalls()
     session.update(processing_state="idle", error=None)
     return {"reset": True}
 
@@ -655,6 +682,19 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     raise ValueError("Choose an image or video before detecting stalls.")
                 layout = persist_lot_layout(body.get("layout"))
                 height, width = frame.shape[:2]
+                remembered = remembered_spaces_for_frame(session.input_path, width, height)
+                if remembered:
+                    self._send_json(
+                        {
+                            "spaces": remembered,
+                            "count": len(remembered),
+                            "reference_width": width,
+                            "reference_height": height,
+                            "lot_layout": layout,
+                            "remembered": True,
+                        }
+                    )
+                    return
                 spaces = []
                 for index, rect in enumerate(auto_detect_spaces(frame, layout=layout), start=1):
                     spaces.append(space_from_raw(_fit_rect(rect, width, height), index))
@@ -665,6 +705,7 @@ class ParklineHandler(BaseHTTPRequestHandler):
                         "reference_width": width,
                         "reference_height": height,
                         "lot_layout": layout,
+                        "remembered": False,
                     }
                 )
                 return
@@ -696,11 +737,22 @@ class ParklineHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/preview":
+                image_width = body.get("image_width")
+                image_height = body.get("image_height")
                 spaces = split_rows_into_spaces(
                     body.get("rows") or [],
                     body.get("counts") or [],
-                    body.get("image_width"),
-                    body.get("image_height"),
+                    image_width,
+                    image_height,
+                )
+                remember_stalls(
+                    session.input_path,
+                    document_from_request(
+                        spaces,
+                        image_width,
+                        image_height,
+                        session.edge_threshold,
+                    ),
                 )
                 self._send_json({"spaces": spaces, "count": len(spaces)})
                 return
@@ -724,6 +776,7 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     threshold,
                 )
                 save_space_document(document, config.SPACES_PATH)
+                remember_stalls(session.input_path, document)
                 settings = config.load_settings()
                 settings["edge_threshold"] = document["default_threshold"]
                 config.save_settings(settings)

@@ -1219,6 +1219,138 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(loaded["stable_frames"], 4)
             self.assertFalse(loaded["replay"])
 
+    def test_a_new_input_clears_the_previous_stalls(self):
+        with RuntimePatch():
+            first = os.path.join(config.DATA_DIR, "first.png")
+            second = os.path.join(config.DATA_DIR, "second.png")
+            self.assertTrue(cv2.imwrite(first, flat_frame()))
+            self.assertTrue(cv2.imwrite(second, flat_frame()))
+            save_test_spaces([{"id": 1, "x": 8, "y": 8, "w": 24, "h": 24}], 80, 80)
+
+            first_state = server.apply_input(first)
+            self.assertEqual(first_state["processing_state"], "snapshot")
+            self.assertTrue(first_state["has_spaces"])
+
+            missing = server.apply_input(os.path.join(config.DATA_DIR, "missing.jpg"))
+            self.assertEqual(missing["processing_state"], "error")
+            self.assertTrue(os.path.exists(config.SPACES_PATH))
+
+            restored = server.apply_input(first)
+            self.assertTrue(restored["has_spaces"])
+            self.assertEqual(restored["processing_state"], "snapshot")
+
+            second_state = server.apply_input(second)
+            self.assertEqual(second_state["input_path"], os.path.abspath(second))
+            self.assertFalse(second_state["has_spaces"])
+            self.assertEqual(second_state["space_count"], 0)
+            self.assertEqual(second_state["processing_state"], "idle")
+            self.assertTrue(second_state["has_frame"])
+            self.assertFalse(os.path.exists(config.SPACES_PATH))
+            self.assertFalse(os.path.exists(config.STATUS_PATH))
+            self.assertFalse(os.path.exists(config.LIVE_PATH))
+
+    def test_auto_detect_reloads_stalls_saved_for_that_file(self):
+        with RuntimePatch():
+            first = os.path.join(config.DATA_DIR, "first.png")
+            second = os.path.join(config.DATA_DIR, "second.png")
+            self.assertTrue(cv2.imwrite(first, flat_frame()))
+            self.assertTrue(cv2.imwrite(second, flat_frame()))
+            server.apply_input(first, start_processing=False)
+
+            httpd = server.create_server("127.0.0.1", 0)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                drawn_status, drawn = request(
+                    port,
+                    "POST",
+                    "/api/preview",
+                    {
+                        "rows": [[0, 0, 40, 20]],
+                        "counts": [2],
+                        "image_width": 80,
+                        "image_height": 80,
+                    },
+                )
+                final_status, final = request(
+                    port,
+                    "POST",
+                    "/api/spaces",
+                    {
+                        "spaces": [
+                            {"id": 1, "x": 4, "y": 4, "w": 20, "h": 16},
+                            {"id": 2, "x": 28, "y": 4, "w": 20, "h": 16},
+                        ],
+                        "reference_width": 80,
+                        "reference_height": 80,
+                        "default_threshold": 0.08,
+                    },
+                )
+                server.apply_input(second, start_processing=False)
+                away = server.current_state()
+
+                def scan_second(frame, layout="straight"):
+                    return [(2, 2, 12, 12)]
+
+                with unittest.mock.patch(
+                    "parkline.server.auto_detect_spaces",
+                    side_effect=scan_second,
+                ):
+                    other_status, other = request(port, "POST", "/api/autodetect", {})
+
+                server.apply_input(first, start_processing=False)
+                back = server.current_state()
+
+                def fail_detect(frame, layout="straight"):
+                    raise AssertionError("saved stalls should reload without scanning")
+
+                with unittest.mock.patch(
+                    "parkline.server.auto_detect_spaces",
+                    side_effect=fail_detect,
+                ):
+                    status, payload = request(
+                        port,
+                        "POST",
+                        "/api/autodetect",
+                        {"layout": "straight"},
+                    )
+
+                server.reset_spaces()
+
+                def fail_again(frame, layout="straight"):
+                    raise AssertionError("reset must keep the saved stall file")
+
+                with unittest.mock.patch(
+                    "parkline.server.auto_detect_spaces",
+                    side_effect=fail_again,
+                ):
+                    fresh_status, fresh = request(port, "POST", "/api/autodetect", {})
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            self.assertEqual(drawn_status, 200)
+            self.assertEqual(drawn["count"], 2)
+            self.assertEqual(final_status, 200)
+            self.assertTrue(final["saved"])
+            self.assertFalse(away["has_spaces"])
+            self.assertFalse(away["has_remembered_stalls"])
+            self.assertEqual(other_status, 200)
+            self.assertFalse(other["remembered"])
+            self.assertEqual(other["spaces"][0]["x"], 2)
+            self.assertFalse(back["has_spaces"])
+            self.assertTrue(back["has_remembered_stalls"])
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["remembered"])
+            self.assertEqual([space["id"] for space in payload["spaces"]], [1, 2])
+            self.assertEqual(payload["spaces"][0]["x"], 4)
+            self.assertEqual(fresh_status, 200)
+            self.assertTrue(fresh["remembered"])
+            self.assertEqual([space["id"] for space in fresh["spaces"]], [1, 2])
+            self.assertEqual(fresh["spaces"][0]["x"], 4)
+            self.assertTrue(server.current_state()["has_remembered_stalls"])
+
     def test_image_replay_is_not_stored_as_replay(self):
         with RuntimePatch():
             image_path = os.path.join(config.DATA_DIR, "lot.png")

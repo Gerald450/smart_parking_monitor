@@ -1,8 +1,10 @@
+import hashlib
 import json
 import math
 import os
 import threading
 
+from parkline import config
 from parkline.files import save_json_safely
 
 _revision_lock = threading.Lock()
@@ -519,3 +521,51 @@ def save_space_document(document, path):
     }
     save_json_safely(payload, path)
     return payload
+
+
+def stall_memory_path(input_path):
+    normalized = os.path.normcase(os.path.abspath(input_path))
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return os.path.join(config.RUNTIME_DIR, "stall_memory", digest + ".json")
+
+
+def remember_stalls(input_path, document):
+    """Keep a copy of this file's stalls so a later visit can restore them."""
+
+    if not input_path or not isinstance(input_path, str):
+        return None
+    if not os.path.isfile(input_path):
+        return None
+
+    payload = {
+        "input_path": os.path.abspath(input_path),
+        "reference_width": int(document["reference_width"]),
+        "reference_height": int(document["reference_height"]),
+        "default_threshold": float(document["default_threshold"]),
+        "spaces": document["spaces"],
+    }
+    save_json_safely(payload, stall_memory_path(input_path))
+    return payload
+
+
+def load_remembered_document(input_path):
+    if not input_path or not isinstance(input_path, str):
+        return None
+    return load_space_document(stall_memory_path(input_path))
+
+
+def remembered_spaces_for_frame(input_path, frame_width, frame_height):
+    document = load_remembered_document(input_path)
+    if document is None:
+        return None
+
+    spaces = scale_spaces(
+        document["spaces"],
+        document.get("reference_width"),
+        document.get("reference_height"),
+        frame_width,
+        frame_height,
+    )
+    if not spaces_fit(spaces, frame_width, frame_height):
+        return None
+    return spaces
