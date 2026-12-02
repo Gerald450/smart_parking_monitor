@@ -13,10 +13,19 @@ const autoBtn = document.getElementById("auto-btn");
 const autoLiveBtn = document.getElementById("auto-live-btn");
 const aiBtn = document.getElementById("ai-btn");
 const aiLiveBtn = document.getElementById("ai-live-btn");
+const drawLiveBtn = document.getElementById("draw-live-btn");
 const groqKeyInput = document.getElementById("groq-key");
 const deleteBtn = document.getElementById("delete-btn");
 const duplicateBtn = document.getElementById("duplicate-btn");
 const editLiveBtn = document.getElementById("edit-live-btn");
+const developerPanel = document.getElementById("developer-panel");
+const liveThresholdInput = document.getElementById("live-threshold");
+const liveStableInput = document.getElementById("live-stable");
+const liveSpaceField = document.getElementById("live-space-field");
+const liveSpaceId = document.getElementById("live-space-id");
+const liveSpaceThreshold = document.getElementById("live-space-threshold");
+const liveSpaceScore = document.getElementById("live-space-score");
+const boxesBtn = document.getElementById("boxes-btn");
 const resetBtn = document.getElementById("reset-btn");
 const stopBtn = document.getElementById("stop-btn");
 const changeInputBtn = document.getElementById("change-input-btn");
@@ -36,6 +45,7 @@ const stallBoard = document.getElementById("stall-board");
 const ringFill = document.getElementById("ring-fill");
 const openPercent = document.getElementById("open-percent");
 const capacityLine = document.getElementById("capacity-line");
+const unknownStat = document.getElementById("unknown-stat");
 const inputForm = document.getElementById("input-form");
 const inputList = document.getElementById("input-list");
 const inputPath = document.getElementById("input-path");
@@ -50,11 +60,16 @@ const thresholdField = document.getElementById("threshold-field");
 const spaceThreshold = document.getElementById("space-threshold");
 const setupStage = document.getElementById("setup-stage");
 const liveStage = document.getElementById("live-stage");
+const stageEmpty = document.getElementById("stage-empty");
+const previewChip = document.getElementById("preview-chip");
+const previewTitle = document.getElementById("preview-title");
+const previewBadge = document.getElementById("preview-badge");
 
 const RING_LENGTH = 2 * Math.PI * 40;
 const POLL_MS = 2000;
 const KNOWN_STATUSES = new Set(["AVAILABLE", "OCCUPIED", "UNKNOWN"]);
 const LAYOUT_STORAGE_KEY = "parkline-lot-layout";
+const MARK_STORAGE_KEY = "parkline-mark-method";
 
 function selectedLotLayout() {
   const chosen = document.querySelector('input[name="lot-layout"]:checked');
@@ -81,18 +96,45 @@ function storedLotLayout() {
   }
 }
 
+function selectedMarkMethod() {
+  const chosen = document.querySelector('input[name="mark-method"]:checked');
+  if (chosen && (chosen.value === "auto" || chosen.value === "ai")) return chosen.value;
+  return "draw";
+}
+
+function setMarkMethod(method) {
+  const value = method === "auto" || method === "ai" ? method : "draw";
+  const radio = document.querySelector(`input[name="mark-method"][value="${value}"]`);
+  if (radio) radio.checked = true;
+  try {
+    window.localStorage.setItem(MARK_STORAGE_KEY, value);
+  } catch (error) {
+    // Ignore storage failures in private browsing.
+  }
+  if (value === "draw") leaveExampleMode();
+  return value;
+}
+
+function storedMarkMethod() {
+  try {
+    return window.localStorage.getItem(MARK_STORAGE_KEY);
+  } catch (error) {
+    return null;
+  }
+}
+
 const STEP_COPY = [
   {
-    title: "Mark each parking row",
-    help: "Click the four painted corners of a parking row, going around its outline. Then enter how many spaces are in that row.",
-    hint: "Click corner 1 of 4",
-    next: "Generate spaces",
+    title: "Draw stalls",
+    help: "Four corners. The stall count starts at 1.",
+    hint: "Corner 1 of 4",
+    next: "Generate",
   },
   {
-    title: "Adjust the spaces",
-    help: "Drag a corner to follow the painted stall. Duplicate a space onto another row. Arrow keys nudge; Delete removes the selection.",
-    hint: "Click a space to edit it",
-    next: "Start monitoring",
+    title: "Adjust",
+    help: "Drag a corner, or duplicate a stall onto the next row.",
+    hint: "Select a space",
+    next: "Monitor",
   },
 ];
 
@@ -104,7 +146,8 @@ let rows = [];
 let rowCounts = [];
 let pendingPoints = [];
 let previewSpaces = [];
-let currentFilter = "all";
+let currentFilter = "AVAILABLE";
+let pinnedClock = "";
 let selectedStall = null;
 let lastStatus = null;
 let pollTimer = null;
@@ -113,6 +156,32 @@ let editAction = null;
 let editStart = null;
 let editOrigin = null;
 let editingExisting = false;
+let returnToLive = false;
+let developerMode = false;
+let tunedSpaces = [];
+let tuneTimer = null;
+let tuneSerial = 0;
+let holdLive = false;
+let markingExamples = false;
+let exampleStalls = [];
+let detectBusy = false;
+
+function exampleModeActive() {
+  return markingExamples && step === 0 && selectedLotLayout() === "angled";
+}
+
+function leaveExampleMode() {
+  markingExamples = false;
+  exampleStalls = [];
+  pendingPoints = [];
+}
+let loadedInputPath = "";
+let workingPhoto = null;
+let showingPreview = false;
+let previewRequest = 0;
+let pathPreviewTimer = null;
+let previewObjectUrl = "";
+const MEDIA_EXT = /\.(jpe?g|png|bmp|webp|mp4|avi|mov|mkv|webm|m4v)$/i;
 
 const HANDLE_SIZE = 18;
 
@@ -123,10 +192,13 @@ function fitStage(stage, width, height) {
 
 function show(view) {
   const isSetup = view === "setup";
+  if (isSetup) leaveDeveloperMode();
   setupView.hidden = !isSetup;
   liveView.hidden = isSetup;
   setupView.classList.toggle("hidden", !isSetup);
   liveView.classList.toggle("hidden", isSetup);
+  if (isSetup) clock.removeAttribute("title");
+  tickClock();
 }
 
 function pad(value) {
@@ -134,6 +206,10 @@ function pad(value) {
 }
 
 function tickClock() {
+  if (pinnedClock && liveView && !liveView.hidden) {
+    clock.textContent = pinnedClock;
+    return;
+  }
   const now = new Date();
   clock.textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(
     now.getSeconds()
@@ -219,6 +295,13 @@ function rectToQuad(box) {
   ];
 }
 
+function quadOf(space) {
+  if (Array.isArray(space.quad) && space.quad.length === 4) {
+    return uncrossQuad(space.quad.map((point) => [Number(point[0]), Number(point[1])]));
+  }
+  return rectToQuad(rectOf(space));
+}
+
 function turn(origin, end, point) {
   return (end[0] - origin[0]) * (point[1] - origin[1]) - (end[1] - origin[1]) * (point[0] - origin[0]);
 }
@@ -255,13 +338,6 @@ function uncrossQuad(quad) {
     if (point[1] < best[1] || (point[1] === best[1] && point[0] < best[0])) start = index;
   });
   return ordered.slice(start).concat(ordered.slice(0, start));
-}
-
-function quadOf(space) {
-  if (Array.isArray(space.quad) && space.quad.length === 4) {
-    return uncrossQuad(space.quad.map((point) => [Number(point[0]), Number(point[1])]));
-  }
-  return rectToQuad(rectOf(space));
 }
 
 function applyQuad(space, quad) {
@@ -380,8 +456,21 @@ function drawHandle(x, y) {
   context.strokeRect(x - size / 2, y - size / 2, size, size);
 }
 
+function stallCountAt(index) {
+  const value = Number(rowCounts[index]);
+  return Number.isInteger(value) && value > 0 ? value : 1;
+}
+
+function drawnName(index) {
+  return stallCountAt(index) === 1 ? `Stall ${index + 1}` : `Row ${index + 1}`;
+}
+
+function drawnMark(index) {
+  return stallCountAt(index) === 1 ? `STALL ${index + 1}` : `ROW ${index + 1}`;
+}
+
 function renderRowCountFields() {
-  const showCounts = step === 0 && rows.length > 0;
+  const showCounts = step === 0 && rows.length > 0 && !isUncommittedPreview();
   rowCountFields.hidden = !showCounts;
   if (!showCounts) {
     rowCountFields.replaceChildren();
@@ -395,42 +484,90 @@ function renderRowCountFields() {
   rows.forEach((row, index) => {
     const label = document.createElement("label");
     label.className = "row-count";
-    label.textContent = `Row ${index + 1} spaces`;
+    const name = document.createElement("span");
+    name.className = "row-count-name";
+    name.textContent = drawnName(index);
     const input = document.createElement("input");
     input.id = `row-count-${index}`;
     input.type = "number";
     input.min = "1";
     input.step = "1";
-    input.value = rowCounts[index] || "";
+    input.value = rowCounts[index] || "1";
     input.addEventListener("input", () => {
       rowCounts[index] = input.value;
+      name.textContent = drawnName(index);
+      redrawSetup();
     });
-    label.appendChild(input);
+    label.append(name, input);
     rowCountFields.appendChild(label);
   });
 }
 
+function isUncommittedPreview() {
+  const path = inputPath.value.trim();
+  return Boolean(showingPreview && path && path !== loadedInputPath);
+}
+
+function updatePreviewChrome() {
+  const path = inputPath.value.trim();
+  const uncommitted = isUncommittedPreview();
+  if (previewTitle) previewTitle.textContent = path ? fileName(path) : "No file selected";
+  if (previewBadge) {
+    previewBadge.hidden = !lotPhoto;
+    previewBadge.textContent = uncommitted ? "Preview" : "Ready";
+    previewBadge.className = uncommitted ? "pill waiting" : "pill snapshot";
+  }
+  if (previewChip) previewChip.hidden = !lotPhoto;
+  if (stageEmpty) stageEmpty.hidden = Boolean(lotPhoto);
+  canvas.hidden = !lotPhoto;
+  canvas.style.pointerEvents = lotPhoto && !uncommitted && !detectBusy ? "auto" : "none";
+  if (useInputBtn) useInputBtn.textContent = uncommitted ? "Use file" : "Use lot";
+}
+
 function updateEditorChrome() {
-  const editing = step === 1;
+  const previewOnly = isUncommittedPreview();
+  const editing = step === 1 && !previewOnly;
   const hasSelection = editing && selectedEditIndex != null;
   deleteBtn.hidden = !hasSelection;
   duplicateBtn.hidden = !hasSelection;
   thresholdField.hidden = !hasSelection;
-  undoBtn.hidden = step !== 0;
-  autoBtn.hidden = step !== 0;
-  aiBtn.hidden = step !== 0;
+  undoBtn.hidden = previewOnly || step !== 0;
+  undoBtn.disabled = previewOnly;
+  undoBtn.textContent = "Undo";
+  const markMethod = selectedMarkMethod();
+  autoBtn.hidden = step !== 0 || markMethod !== "auto";
+  autoBtn.disabled = previewOnly || detectBusy;
+  aiBtn.hidden = step !== 0 || markMethod !== "ai";
+  aiBtn.disabled = previewOnly || detectBusy;
+  aiBtn.textContent = exampleModeActive() && exampleStalls.length >= 2 ? "Label" : "AI";
+  backBtn.textContent = exampleModeActive() ? "Draw" : returnToLive && step === 0 ? "Live" : "Back";
+  backBtn.disabled = step === 0 && !editingExisting && !exampleModeActive() && !returnToLive;
+  if (!detectBusy) nextBtn.disabled = previewOnly;
 
-  if (hasSelection) {
+  if (previewOnly) {
+    drawHint.textContent = "Preview. Use this file to mark stalls.";
+  } else if (hasSelection) {
     const space = previewSpaces[selectedEditIndex];
     spaceThreshold.value = space.threshold == null ? "" : String(space.threshold);
-    drawHint.textContent = `Space ${space.id} selected. Drag a corner to follow the painted stall.`;
+    drawHint.textContent = `Space ${space.id}. Drag a corner.`;
   } else if (editing) {
-    drawHint.textContent = `Drag a space to move it, or click four corners to add one. ${previewSpaces.length} spaces`;
+    drawHint.textContent = `Drag corners · ${previewSpaces.length}`;
+  } else if (exampleModeActive() && exampleStalls.length >= 2) {
+    drawHint.textContent = "Ready for AI";
+  } else if (exampleModeActive() && pendingPoints.length) {
+    drawHint.textContent = `Stall ${exampleStalls.length + 1} · corner ${pendingPoints.length + 1}`;
+  } else if (exampleModeActive()) {
+    drawHint.textContent = `Stall ${exampleStalls.length + 1} · corner 1`;
   } else if (pendingPoints.length) {
-    drawHint.textContent = `Click corner ${pendingPoints.length + 1} of 4`;
+    drawHint.textContent = `Corner ${pendingPoints.length + 1} of 4`;
+  } else if (!lotPhoto) {
+    drawHint.textContent = "Select a file";
+  } else if (step === 0) {
+    drawHint.textContent = copyForStep(0).hint;
   }
 
   renderRowCountFields();
+  updatePreviewChrome();
 }
 
 function drawBox(box, color, label) {
@@ -485,17 +622,28 @@ function scaleSpacesToPhoto(spaces, referenceWidth, referenceHeight) {
 }
 
 function redrawSetup() {
-  if (!lotPhoto) return;
+  if (!lotPhoto) {
+    updateEditorChrome();
+    return;
+  }
 
   canvas.width = lotPhoto.naturalWidth;
   canvas.height = lotPhoto.naturalHeight;
   fitStage(setupStage, canvas.width, canvas.height);
   context.drawImage(lotPhoto, 0, 0);
 
+  if (isUncommittedPreview()) {
+    updateEditorChrome();
+    return;
+  }
+
   if (step === 0) {
     rows.forEach((row, index) => {
       const quad = uncrossQuad(row.quad || rectToQuad(row));
-      drawQuad(quad, "rgb(110, 176, 255)", `ROW ${index + 1}`);
+      drawQuad(quad, "rgb(110, 176, 255)", drawnMark(index));
+    });
+    exampleStalls.forEach((quad, index) => {
+      drawQuad(uncrossQuad(quad), "rgb(255, 170, 40)", `STALL ${index + 1}`);
     });
     pendingPoints.forEach((point, index) => {
       drawHandle(point.x, point.y);
@@ -536,9 +684,48 @@ function redrawSetup() {
   updateEditorChrome();
 }
 
+function copyForStep(nextStep) {
+  if (exampleModeActive()) {
+    return {
+      title: "Two examples",
+      help: "Mark two neighboring stalls. AI copies that shape.",
+      hint: "Stall 1 · corner 1",
+      next: STEP_COPY[0].next,
+    };
+  }
+  if (nextStep === 0 && selectedMarkMethod() === "draw") {
+    return {
+      title: "Draw stalls",
+      help: "Four corners. The stall count starts at 1.",
+      hint: "Corner 1 of 4",
+      next: "Generate",
+    };
+  }
+  if (nextStep === 0 && selectedMarkMethod() === "auto") {
+    return {
+      title: "Auto",
+      help: "Search this frame for painted stalls.",
+      hint: "Auto, or corner 1 of 4",
+      next: "Generate",
+    };
+  }
+  if (nextStep === 0 && selectedMarkMethod() === "ai") {
+    return {
+      title: "AI",
+      help:
+        selectedLotLayout() === "angled"
+          ? "Mark two neighboring stalls, then AI."
+          : "Send this frame to Groq.",
+      hint: "AI, or corner 1 of 4",
+      next: "Generate",
+    };
+  }
+  return STEP_COPY[nextStep];
+}
+
 function setStep(nextStep) {
   step = nextStep;
-  const copy = STEP_COPY[step];
+  const copy = copyForStep(step);
   setupTitle.textContent = copy.title;
   setupHelp.textContent = copy.help;
   drawHint.textContent = copy.hint;
@@ -546,7 +733,7 @@ function setStep(nextStep) {
   setupSteps.forEach((item, index) => {
     item.classList.toggle("is-active", index === step);
   });
-  backBtn.disabled = step === 0 && !editingExisting;
+  backBtn.disabled = step === 0 && !editingExisting && !exampleModeActive() && !returnToLive;
   nextBtn.classList.add("solid");
   nextBtn.classList.remove("ghost");
   canvas.style.pointerEvents = lotPhoto ? "auto" : "none";
@@ -564,7 +751,7 @@ function capturePointer(event) {
 }
 
 function beginDraw(event) {
-  if (!lotPhoto) return;
+  if (detectBusy || !lotPhoto || isUncommittedPreview()) return;
   if (step === 1) {
     beginEdit(event);
     return;
@@ -633,12 +820,28 @@ function moveDraw(event) {
   redrawSetup();
 }
 
+function storeExampleStall(quad) {
+  if (exampleStalls.length >= 2) return;
+  exampleStalls.push(quad.map((point) => [Math.round(point[0]), Math.round(point[1])]));
+}
+
+function quadsFromRows(limit = 2) {
+  return rows
+    .filter((row) => Array.isArray(row.quad) && row.quad.length === 4)
+    .slice(0, limit)
+    .map((row) => row.quad.map((point) => [Math.round(point[0]), Math.round(point[1])]));
+}
+
 function finishPendingQuad() {
   const quad = uncrossQuad(pendingPoints.map((point) => [point.x, point.y]));
   pendingPoints = [];
+  if (step === 0 && exampleModeActive()) {
+    storeExampleStall(quad);
+    return;
+  }
   if (step === 0) {
     rows.push({ quad });
-    rowCounts.push("");
+    rowCounts.push("1");
     previewSpaces = [];
     return;
   }
@@ -664,6 +867,12 @@ function endDraw(event) {
   drawStart = null;
   drawing = null;
 
+  if (exampleModeActive() && exampleStalls.length >= 2) {
+    pendingPoints = [];
+    redrawSetup();
+    return;
+  }
+
   if (box[2] < 12 || box[3] < 12) {
     pendingPoints.push(point);
     if (pendingPoints.length === 4) finishPendingQuad();
@@ -673,9 +882,15 @@ function endDraw(event) {
 
   const clamped = clampBox(box);
   const quad = rectToQuad(clamped);
+  if (step === 0 && exampleModeActive()) {
+    storeExampleStall(quad);
+    pendingPoints = [];
+    redrawSetup();
+    return;
+  }
   if (step === 0) {
     rows.push({ quad });
-    rowCounts.push("");
+    rowCounts.push("1");
     previewSpaces = [];
     pendingPoints = [];
   } else if (step === 1) {
@@ -704,9 +919,19 @@ function readRowCounts() {
 async function goNext() {
   try {
     nextBtn.disabled = true;
+    if (isUncommittedPreview()) {
+      throw new Error("Use this file before marking stalls.");
+    }
 
     if (step === 0) {
       if (!lotPhoto) throw new Error("Choose an image or video before marking rows.");
+      if (exampleModeActive()) {
+        if (exampleStalls.length < 2) {
+          throw new Error("Mark two neighboring stalls, then click AI detect.");
+        }
+        await aiDetect();
+        return;
+      }
       if (!rows.length) throw new Error("Draw at least one parking row.");
       const counts = readRowCounts();
       const payload = await fetchJSON("/api/preview", {
@@ -741,17 +966,30 @@ async function goNext() {
     });
 
     editingExisting = false;
+    returnToLive = false;
     selectedEditIndex = null;
     show("live");
     await refreshLive();
   } catch (error) {
     setupHelp.textContent = error.message;
   } finally {
-    nextBtn.disabled = false;
+    nextBtn.disabled = isUncommittedPreview();
   }
 }
 
 function goBack() {
+  if (exampleModeActive()) {
+    leaveExampleMode();
+    setMarkMethod("draw");
+    setStep(0);
+    return;
+  }
+  if (step === 0 && returnToLive) {
+    returnToLive = false;
+    show("live");
+    refreshLive();
+    return;
+  }
   if (step === 1) {
     selectedEditIndex = null;
     if (editingExisting) {
@@ -791,6 +1029,136 @@ function nudgeSelected(dx, dy) {
   redrawSetup();
 }
 
+function setPollRate() {
+  if (!pollTimer) return;
+  window.clearInterval(pollTimer);
+  pollTimer = window.setInterval(refreshLive, developerMode ? 700 : POLL_MS);
+}
+
+function leaveDeveloperMode() {
+  const wasActive = developerMode;
+  developerMode = false;
+  window.clearTimeout(tuneTimer);
+  if (developerPanel) developerPanel.hidden = true;
+  if (liveSpaceField) liveSpaceField.hidden = true;
+  if (liveSpaceScore) liveSpaceScore.textContent = "";
+  if (editLiveBtn) {
+    editLiveBtn.classList.remove("is-active");
+    editLiveBtn.setAttribute("aria-pressed", "false");
+  }
+  if (wasActive) setPollRate();
+}
+
+function savedSpace(spaceId) {
+  return (tunedSpaces || []).find((space) => Number(space.id) === Number(spaceId)) || null;
+}
+
+function syncSelectedSpaceField() {
+  const selected = developerMode && selectedStall != null;
+  if (liveSpaceField) liveSpaceField.hidden = !selected;
+  if (!selected) {
+    if (liveSpaceScore) liveSpaceScore.textContent = "";
+    return;
+  }
+  if (liveSpaceId) liveSpaceId.textContent = pad(selectedStall);
+  const saved = savedSpace(selectedStall);
+  const live = (lastStatus?.spaces || []).find((space) => Number(space.id) === Number(selectedStall));
+  if (liveSpaceThreshold && document.activeElement !== liveSpaceThreshold) {
+    liveSpaceThreshold.value = saved && saved.threshold != null ? String(saved.threshold) : "";
+  }
+  if (!liveSpaceScore) return;
+  const score = Number(live?.edge_ratio);
+  liveSpaceScore.textContent = Number.isFinite(score)
+    ? `Edge score ${score.toFixed(3)}. Raise the threshold to mark this stall open.`
+    : "Empty uses the edge threshold.";
+}
+
+function readTuneBody() {
+  const thresholdText = liveThresholdInput.value.trim();
+  const framesText = liveStableInput.value.trim();
+  if (!thresholdText || thresholdText.endsWith(".") || !framesText || framesText.endsWith(".")) {
+    return null;
+  }
+  const threshold = Number(thresholdText);
+  const frames = Number(framesText);
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) return null;
+  if (!Number.isInteger(frames) || frames < 1) return null;
+  const body = { edge_threshold: threshold, stable_frames: frames };
+  if (selectedStall != null && liveSpaceField && !liveSpaceField.hidden) {
+    const raw = liveSpaceThreshold.value.trim();
+    if (raw.endsWith(".")) return null;
+    body.space_id = selectedStall;
+    if (raw === "") {
+      body.space_threshold = null;
+    } else {
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0 || value > 1) return null;
+      body.space_threshold = value;
+    }
+  }
+  return body;
+}
+
+async function pushTune() {
+  const body = readTuneBody();
+  if (!body || !developerMode) return;
+  const serial = ++tuneSerial;
+  holdLive = true;
+  try {
+    const payload = await fetchJSON("/api/tune", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (serial !== tuneSerial || !developerMode) return;
+    if (payload.edge_threshold != null) edgeThresholdInput.value = payload.edge_threshold;
+    if (payload.stable_frames != null) stableFramesInput.value = payload.stable_frames;
+    if (Array.isArray(payload.spaces)) tunedSpaces = payload.spaces;
+    if (payload.status) renderLive(payload.status, payload);
+    else syncSelectedSpaceField();
+  } catch (error) {
+    if (serial === tuneSerial) setSuggestion(error.message, "error");
+  } finally {
+    if (serial === tuneSerial) holdLive = false;
+  }
+}
+
+function scheduleTune() {
+  if (!developerMode) return;
+  window.clearTimeout(tuneTimer);
+  tuneTimer = window.setTimeout(pushTune, 180);
+}
+
+async function toggleDeveloperMode() {
+  if (developerMode) {
+    leaveDeveloperMode();
+    return;
+  }
+  try {
+    const payload = await fetchJSON("/api/spaces");
+    if (!payload.spaces || !payload.spaces.length) {
+      throw new Error("No saved stalls to tune yet.");
+    }
+    tunedSpaces = payload.spaces;
+    developerMode = true;
+    if (payload.default_threshold != null) {
+      liveThresholdInput.value = payload.default_threshold;
+      edgeThresholdInput.value = payload.default_threshold;
+    } else {
+      liveThresholdInput.value = edgeThresholdInput.value;
+    }
+    liveStableInput.value = stableFramesInput.value;
+    developerPanel.hidden = false;
+    editLiveBtn.classList.add("is-active");
+    editLiveBtn.setAttribute("aria-pressed", "true");
+    setPollRate();
+    syncSelectedSpaceField();
+  } catch (error) {
+    developerMode = false;
+    setSuggestion(error.message, "error");
+  }
+}
+
 async function editCurrentStalls() {
   try {
     const payload = await fetchJSON("/api/spaces");
@@ -809,15 +1177,20 @@ async function editCurrentStalls() {
     editingExisting = true;
     show("setup");
     setStep(1);
-    setupHelp.textContent = `Editing ${payload.count} spaces. Drag to move, duplicate one onto another row, then start monitoring.`;
+    setupHelp.textContent = `${payload.count} spaces. Drag, duplicate, then Monitor.`;
   } catch (error) {
-    suggestion.textContent = error.message;
+    setSuggestion(error.message, "error");
   }
 }
 
 function undoRow() {
   if (pendingPoints.length) {
     pendingPoints.pop();
+    redrawSetup();
+    return;
+  }
+  if (exampleModeActive() && exampleStalls.length) {
+    exampleStalls.pop();
     redrawSetup();
     return;
   }
@@ -828,10 +1201,12 @@ function undoRow() {
 }
 
 function setDetectBusy(busy) {
+  detectBusy = busy;
   autoBtn.disabled = busy;
   autoLiveBtn.disabled = busy;
   aiBtn.disabled = busy;
   aiLiveBtn.disabled = busy;
+  if (!busy) updatePreviewChrome();
 }
 
 async function autoDetect() {
@@ -844,22 +1219,51 @@ async function aiDetect() {
 
 async function detectStalls(kind) {
   const fromLive = liveView.hidden === false;
+  if (!fromLive && isUncommittedPreview()) {
+    setupHelp.textContent = "Use this file before detecting stalls.";
+    return;
+  }
   const usingAi = kind === "ai";
+  const layout = selectedLotLayout();
+  if (usingAi && layout === "angled" && exampleStalls.length < 2) {
+    const drawn = quadsFromRows(2);
+    if (drawn.length === 2) {
+      exampleStalls = drawn;
+    } else {
+      markingExamples = true;
+      pendingPoints = [];
+      show("setup");
+      setStep(0);
+      const rail = document.querySelector(".setup-rail");
+      if (rail) rail.scrollTop = 0;
+      return;
+    }
+  }
+  const seeded = usingAi && layout === "angled" && exampleStalls.length === 2;
+  if (!usingAi) leaveExampleMode();
+  const savedExamples = exampleStalls.map((quad) => quad.map((point) => point.slice()));
   try {
     setDetectBusy(true);
+    markingExamples = false;
     show("setup");
     setStep(0);
-    const layout = selectedLotLayout();
-    setupHelp.textContent = usingAi
-      ? `Asking Groq to mark painted stalls on this ${layout} lot…`
-      : `Scanning this ${layout} lot for painted stalls…`;
+    if (seeded) {
+      setupTitle.textContent = "Label";
+      setupHelp.textContent = "Copying your two stalls…";
+    } else {
+      setupHelp.textContent = usingAi ? "Detecting stalls…" : "Scanning for stalls…";
+    }
 
     const payload = await fetchJSON(usingAi ? "/api/ai-detect" : "/api/autodetect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(
         usingAi
-          ? { api_key: groqKeyInput.value.trim(), layout }
+          ? {
+              api_key: groqKeyInput.value.trim(),
+              layout,
+              ...(seeded ? { examples: savedExamples } : {}),
+            }
           : { layout }
       ),
     });
@@ -868,17 +1272,25 @@ async function detectStalls(kind) {
     rows = [];
     rowCounts = [];
     pendingPoints = [];
+    exampleStalls = [];
+    markingExamples = false;
     selectedEditIndex = null;
     editingExisting = fromLive;
     show("setup");
     setStep(1);
-    setupHelp.textContent = `Found ${payload.count} stalls. Delete any box that is not a parking space, then save.`;
+    setupHelp.textContent = payload.remembered
+      ? `${payload.count} saved stalls for this file. Edit them, then Monitor.`
+      : `${payload.count} stalls. Remove extras, then Monitor.`;
     if (usingAi) markSavedApiKey(payload.has_ai_key);
   } catch (error) {
     show("setup");
+    if (seeded) {
+      exampleStalls = savedExamples;
+      markingExamples = true;
+    }
     setStep(0);
     setupHelp.textContent = error.message;
-    drawHint.textContent = "Draw each parking row instead";
+    if (!seeded) drawHint.textContent = "Draw the rows instead";
   } finally {
     setDetectBusy(false);
   }
@@ -914,27 +1326,21 @@ function describeSource(state) {
 
 function applySourceLabel(state) {
   const label = describeSource(state);
-  sourcePill.textContent = state?.source_type === "camera" ? "Camera" : label.split(" · ")[0];
+  const named = state?.input_path ? fileName(state.input_path) : label;
+  sourcePill.textContent = named;
+  sourcePill.title = label;
   sourceLine.textContent = label;
-  inputKind.textContent = state?.camera_available
-    ? label
-    : `${label}. A camera is not required.`;
+  inputKind.textContent = "";
 }
 
-function formatObserved(iso, state) {
-  if (!iso) return "No observation yet";
+function formatObserved(iso) {
+  if (!iso) return "";
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "No observation yet";
-  const clockText = date.toLocaleTimeString([], {
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], {
     hour: "numeric",
     minute: "2-digit",
-    second: "2-digit",
   });
-  const processing = state?.processing_state;
-  if (processing === "stopped" || processing === "completed" || processing === "error") {
-    return `Last observed ${clockText}`;
-  }
-  return `Observed ${clockText}`;
 }
 
 function cleanStatus(status) {
@@ -988,6 +1394,7 @@ function selectStall(spaceId, status) {
     renderOverlay(status);
     renderBoard(status, true);
   }
+  if (developerMode) syncSelectedSpaceField();
 }
 
 function renderOverlay(status) {
@@ -1033,7 +1440,8 @@ function renderOverlay(status) {
     text.setAttribute("y", Number(quad[0][1]) + 16);
     text.textContent = String(space.id);
 
-    group.append(title, polygon, text);
+    group.append(title, polygon);
+    if (statusName !== "OCCUPIED" || selected || suggestedSpace) group.append(text);
     group.addEventListener("click", () => {
       selectStall(space.id, status);
     });
@@ -1053,7 +1461,13 @@ function renderBoard(status, scrollSelected = false) {
   if (!spaces.length) {
     const empty = document.createElement("li");
     empty.className = "stall-empty";
-    empty.textContent = currentFilter === "all" ? "No spaces to show yet." : "No spaces match this filter.";
+    const emptyLabel = {
+      all: "No spaces",
+      AVAILABLE: "None open",
+      OCCUPIED: "None taken",
+      UNKNOWN: "None unknown",
+    };
+    empty.textContent = emptyLabel[currentFilter] || "None";
     stallBoard.appendChild(empty);
     return;
   }
@@ -1062,22 +1476,16 @@ function renderBoard(status, scrollSelected = false) {
     const item = document.createElement("li");
     const suggestedSpace = suggested && Number(suggested.id) === Number(space.id);
     const selected = selectedStall === Number(space.id);
+    item.classList.add(space.status.toLowerCase());
     if (suggestedSpace) item.classList.add("is-suggested");
     if (selected) item.classList.add("is-selected");
+    item.textContent = pad(space.id);
+    item.title = suggestedSpace ? "Next" : prettyStatus(space.status);
+    item.setAttribute(
+      "aria-label",
+      `Space ${pad(space.id)}, ${suggestedSpace ? "next" : prettyStatus(space.status).toLowerCase()}`
+    );
 
-    const number = document.createElement("span");
-    number.className = "stall-no";
-    number.textContent = pad(space.id);
-
-    const state = document.createElement("span");
-    state.className = `stall-state ${space.status.toLowerCase()}`;
-    state.textContent = prettyStatus(space.status);
-
-    const hint = document.createElement("span");
-    hint.className = "stall-hint";
-    hint.textContent = suggestedSpace ? "Park here" : "";
-
-    item.append(number, state, hint);
     item.addEventListener("click", () => selectStall(space.id, lastStatus));
     stallBoard.appendChild(item);
     if (selected && scrollSelected) item.scrollIntoView({ block: "nearest" });
@@ -1086,13 +1494,19 @@ function renderBoard(status, scrollSelected = false) {
 
 function lotHeading(state) {
   const processing = state?.processing_state;
-  if (processing === "snapshot") return "Static snapshot";
-  if (processing === "completed") return "Final video results";
-  if (processing === "stopped") return "Stopped video results";
-  if (processing === "error") return "Results unavailable";
-  if (processing === "running" && state.replay) return "Video replay";
-  if (processing === "running") return "Video processing";
+  if (processing === "snapshot") return "Snapshot";
+  if (processing === "completed") return "Final";
+  if (processing === "stopped") return "Stopped";
+  if (processing === "error") return "Unavailable";
+  if (processing === "running" && state.replay) return "Replay";
+  if (processing === "running") return "Live";
   return "Parking lot";
+}
+
+function setSuggestion(text, kind) {
+  suggestion.textContent = text || "";
+  suggestion.classList.toggle("is-action", kind === "action");
+  suggestion.classList.toggle("is-error", kind === "error");
 }
 
 function suggestionFor(status, state) {
@@ -1103,32 +1517,12 @@ function suggestionFor(status, state) {
 
   const spaces = status?.spaces || [];
   const openStall = firstAvailable(spaces);
-  if (processing === "snapshot") {
-    const extra = openStall ? ` Space ${pad(openStall.id)} is available.` : "";
-    return `Static snapshot from an image. This is not a live feed.${extra}`;
+  if (openStall) return `Park ${pad(openStall.id)}`;
+  if (processing === "running" && status && status.total > 0 && status.unknown === status.total) {
+    return "Settling";
   }
-  if (processing === "stopped") {
-    return "Video processing is stopped. These are the last results.";
-  }
-  if (processing === "completed") {
-    return "The video finished. These are the final results.";
-  }
-  if (processing === "running" && state.replay) {
-    return openStall
-      ? `Replay running. Space ${pad(openStall.id)} is available.`
-      : "Replay running. Spaces stay unknown until the result is stable.";
-  }
-  if (processing === "running") {
-    if (status && status.total > 0 && status.unknown === status.total) {
-      return "Processing the video. Spaces stay unknown until the result is stable.";
-    }
-    if (openStall) return `Processing the video. Space ${pad(openStall.id)} is available.`;
-    if (status && status.available === 0 && status.total > 0) {
-      return "Processing the video. No space is marked available.";
-    }
-    return "Processing the video.";
-  }
-  return "Choose an image or video to begin.";
+  if (status && status.available === 0 && status.total > 0) return "Full";
+  return "";
 }
 
 function renderLive(status, state) {
@@ -1148,19 +1542,33 @@ function renderLive(status, state) {
   availableCount.textContent = displayCount(available);
   occupiedCount.textContent = displayCount(occupied);
   unknownCount.textContent = displayCount(unknown);
+  if (unknownStat) unknownStat.hidden = Number(unknown) === 0;
   ringFill.style.strokeDasharray = String(RING_LENGTH);
   ringFill.style.strokeDashoffset = String(RING_LENGTH * (1 - ratio));
   if (Number.isFinite(total) && total > 0 && Number.isFinite(availableNumber)) {
     openPercent.textContent = `${Math.round(ratio * 100)}%`;
-    capacityLine.textContent = `${availableNumber} of ${total} spaces open`;
+    capacityLine.textContent = String(total);
   } else {
     openPercent.textContent = "—";
-    capacityLine.textContent = "No spaces yet";
+    capacityLine.textContent = "—";
   }
-  updatedAt.textContent = formatObserved(status?.observed_at, state);
+  pinnedClock = formatObserved(status?.observed_at);
+  updatedAt.textContent = pinnedClock;
+  if (pinnedClock) {
+    clock.textContent = pinnedClock;
+    clock.title = "Observed";
+  } else {
+    clock.removeAttribute("title");
+  }
   lotTitle.textContent = lotHeading(state);
   applySourceLabel(state);
-  suggestion.textContent = suggestionFor(status, state);
+  const suggestionText = suggestionFor(status, state);
+  const suggestionKind = suggestionText.startsWith("Park ")
+    ? "action"
+    : state?.processing_state === "error"
+      ? "error"
+      : "";
+  setSuggestion(suggestionText, suggestionKind);
   stopBtn.hidden = !(state?.source_type === "video" && state?.processing_state === "running");
 
   const processing = state?.processing_state;
@@ -1184,11 +1592,15 @@ function renderLive(status, state) {
 
   if (status && Array.isArray(status.spaces)) renderOverlay(status);
   renderBoard(status);
+  if (developerMode) syncSelectedSpaceField();
 }
 
 async function refreshLive() {
+  if (holdLive) return;
+  const serial = tuneSerial;
   try {
     const state = await fetchJSON("/api/state");
+    if (holdLive || serial !== tuneSerial) return;
     applySourceLabel(state);
     if (!setupView.hidden) return;
 
@@ -1203,16 +1615,37 @@ async function refreshLive() {
     if (state.has_status) {
       status = await fetchJSON(`/status.json?t=${Date.now()}`);
     }
+    if (holdLive || serial !== tuneSerial) return;
     renderLive(status, state);
   } catch (error) {
     setLiveStatus("offline", "Offline");
-    suggestion.textContent = `Connection failed. ${error.message}`;
+    setSuggestion(`Connection failed. ${error.message}`, "error");
   }
+}
+
+function drawRowsFromLive() {
+  setMarkMethod("draw");
+  pendingPoints = [];
+  returnToLive = true;
+  show("setup");
+  setStep(0);
+}
+
+function clearDraftStalls() {
+  rows = [];
+  rowCounts = [];
+  pendingPoints = [];
+  previewSpaces = [];
+  selectedEditIndex = null;
+  editingExisting = false;
+  drawing = null;
+  drawStart = null;
+  lastStatus = null;
 }
 
 async function resetLot() {
   const confirmed = window.confirm(
-    "Recalibrate the lot? This clears saved space boxes so you can mark them again."
+    "This action will clear all stalls. Are you sure?"
   );
   if (!confirmed) return;
 
@@ -1222,13 +1655,8 @@ async function resetLot() {
     body: "{}",
   });
 
-  rows = [];
-  rowCounts = [];
-  pendingPoints = [];
-  previewSpaces = [];
-  selectedEditIndex = null;
-  editingExisting = false;
-  lastStatus = null;
+  clearDraftStalls();
+  returnToLive = false;
   stallBoard.replaceChildren();
   lotOverlay.replaceChildren();
   availableCount.textContent = "—";
@@ -1255,6 +1683,7 @@ async function useSelectedInput(event) {
         layout: selectedLotLayout(),
       }),
     });
+    const previousPath = loadedInputPath;
     applyStateToForm(state);
     applySourceLabel(state);
     if (state.error) {
@@ -1263,18 +1692,32 @@ async function useSelectedInput(event) {
       show("setup");
       return;
     }
+    if (state.input_path) loadedInputPath = state.input_path;
+    const inputChanged = Boolean(previousPath) && state.input_path !== previousPath;
+    previewRequest += 1;
+    if (inputChanged) {
+      clearDraftStalls();
+      leaveExampleMode();
+    }
     if (state.has_frame) {
       lotPhoto = await loadLotPhoto();
+      workingPhoto = lotPhoto;
+      showingPreview = false;
       redrawSetup();
     }
-    if (state.has_spaces && state.processing_state !== "idle") {
+    markSelectedFile(inputPath.value.trim());
+    if (!inputChanged && state.has_spaces && state.processing_state !== "idle") {
       show("live");
       await refreshLive();
       return;
     }
     show("setup");
     setStep(0);
-    setupHelp.textContent = "File ready. Click the four corners of each parking row.";
+    setupHelp.textContent = inputChanged
+      ? state.has_remembered_stalls
+        ? "This file has saved stalls. Auto reloads them."
+        : "New lot loaded. Mark this lot, or use auto-detect."
+      : "File ready. Click the four corners of each stall. The count starts at 1.";
   } catch (error) {
     inputError.textContent = error.message;
   } finally {
@@ -1293,25 +1736,121 @@ function applyStateToForm(state) {
   if (state.lot_layout) setLotLayout(state.lot_layout);
 }
 
-function fillInputList(inputs) {
-  inputList.replaceChildren();
-  const blank = document.createElement("option");
-  blank.value = "";
-  blank.textContent = "Files in data/";
-  inputList.appendChild(blank);
-  (inputs || []).forEach((item) => {
-    const option = document.createElement("option");
-    option.value = item.path;
-    option.textContent = `${item.name} (${item.source_type})`;
-    inputList.appendChild(option);
+function markSelectedFile(path, scroll) {
+  const selected = String(path || "").trim();
+  inputList.querySelectorAll(".file-option").forEach((button) => {
+    const match = button.dataset.path === selected;
+    button.classList.toggle("is-selected", match);
+    button.setAttribute("aria-selected", match ? "true" : "false");
+    if (match && scroll) button.scrollIntoView({ block: "nearest" });
   });
 }
 
+function selectListedFile(path) {
+  inputPath.value = path;
+  inputError.textContent = "";
+  markSelectedFile(path, true);
+  showFilePreview(path);
+}
+
+async function loadPreviewImage(path) {
+  const response = await fetch(`/api/frame-preview?path=${encodeURIComponent(path)}`);
+  if (!response.ok) {
+    let message = "Could not preview that file.";
+    try {
+      const payload = await response.json();
+      if (payload.error) message = payload.error;
+    } catch (error) {
+      // Keep the generic message when the body is not JSON.
+    }
+    throw new Error(message);
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = await new Promise((resolve, reject) => {
+      const picture = new Image();
+      picture.onload = () => resolve(picture);
+      picture.onerror = () => reject(new Error("Could not preview that file."));
+      picture.src = url;
+    });
+    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = url;
+    return image;
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
+async function showFilePreview(path) {
+  const requested = ++previewRequest;
+  const trimmed = String(path || "").trim();
+  if (!trimmed) {
+    showingPreview = false;
+    updatePreviewChrome();
+    return;
+  }
+  if (trimmed === loadedInputPath && workingPhoto) {
+    showingPreview = false;
+    lotPhoto = workingPhoto;
+    inputError.textContent = "";
+    redrawSetup();
+    return;
+  }
+  drawHint.textContent = `Loading ${fileName(trimmed)}…`;
+  try {
+    const image = await loadPreviewImage(trimmed);
+    if (requested !== previewRequest) return;
+    if (inputPath.value.trim() !== trimmed) return;
+    lotPhoto = image;
+    showingPreview = trimmed !== loadedInputPath;
+    if (!showingPreview) workingPhoto = image;
+    inputError.textContent = "";
+    redrawSetup();
+  } catch (error) {
+    if (requested !== previewRequest) return;
+    inputError.textContent = error.message;
+    updatePreviewChrome();
+  }
+}
+
+function fillInputList(inputs) {
+  inputList.replaceChildren();
+  const files = inputs || [];
+  if (!files.length) {
+    const empty = document.createElement("p");
+    empty.className = "file-empty";
+    empty.textContent = "Add a file to data/.";
+    inputList.appendChild(empty);
+    return;
+  }
+  files.forEach((item) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "file-option";
+    button.dataset.path = item.path;
+    button.title = item.name;
+    button.setAttribute("role", "option");
+    const name = document.createElement("span");
+    name.className = "file-name";
+    name.textContent = item.name;
+    const kind = document.createElement("span");
+    kind.className = `file-kind is-${item.source_type}`;
+    kind.textContent = item.source_type === "video" ? "Video" : "Image";
+    button.append(name, kind);
+    button.addEventListener("click", () => selectListedFile(item.path));
+    inputList.appendChild(button);
+  });
+  markSelectedFile(inputPath.value.trim());
+}
+
 function showInputSetup() {
+  returnToLive = true;
   show("setup");
   setStep(0);
-  setupHelp.textContent =
-    "Choose a local image or video. Drawing a row does not require a camera.";
+  markSelectedFile(inputPath.value.trim(), true);
+  setupHelp.textContent = "A new file clears saved stalls.";
 }
 
 async function stopVideo() {
@@ -1324,7 +1863,7 @@ async function stopVideo() {
     await refreshLive();
   } catch (error) {
     setLiveStatus("offline", "Offline");
-    suggestion.textContent = `Connection failed. ${error.message}`;
+    setSuggestion(`Connection failed. ${error.message}`, "error");
   }
 }
 
@@ -1351,8 +1890,12 @@ spaceThreshold.addEventListener("input", () => {
   }
 });
 
-inputList.addEventListener("change", () => {
-  if (inputList.value) inputPath.value = inputList.value;
+inputPath.addEventListener("input", () => {
+  markSelectedFile(inputPath.value.trim());
+  window.clearTimeout(pathPreviewTimer);
+  const value = inputPath.value.trim();
+  if (!MEDIA_EXT.test(value)) return;
+  pathPreviewTimer = window.setTimeout(() => showFilePreview(value), 350);
 });
 
 canvas.addEventListener("pointerdown", beginDraw);
@@ -1368,13 +1911,31 @@ autoBtn.addEventListener("click", autoDetect);
 autoLiveBtn.addEventListener("click", autoDetect);
 aiBtn.addEventListener("click", aiDetect);
 aiLiveBtn.addEventListener("click", aiDetect);
-editLiveBtn.addEventListener("click", editCurrentStalls);
+drawLiveBtn.addEventListener("click", drawRowsFromLive);
+editLiveBtn.addEventListener("click", toggleDeveloperMode);
+boxesBtn.addEventListener("click", () => {
+  leaveDeveloperMode();
+  editCurrentStalls();
+});
+liveThresholdInput.addEventListener("input", scheduleTune);
+liveStableInput.addEventListener("input", scheduleTune);
+liveSpaceThreshold.addEventListener("input", scheduleTune);
 resetBtn.addEventListener("click", resetLot);
 stopBtn.addEventListener("click", stopVideo);
 changeInputBtn.addEventListener("click", showInputSetup);
 inputForm.addEventListener("submit", useSelectedInput);
 document.querySelectorAll('input[name="lot-layout"]').forEach((input) => {
-  input.addEventListener("change", () => setLotLayout(input.value));
+  input.addEventListener("change", () => {
+    const layout = setLotLayout(input.value);
+    if (layout !== "angled") leaveExampleMode();
+    if (liveView.hidden) setStep(step);
+  });
+});
+document.querySelectorAll('input[name="mark-method"]').forEach((input) => {
+  input.addEventListener("change", () => {
+    setMarkMethod(input.value);
+    if (liveView.hidden) setStep(step);
+  });
 });
 
 document.addEventListener("keydown", (event) => {
@@ -1408,6 +1969,8 @@ document.addEventListener("keydown", (event) => {
 async function start() {
   tickClock();
   setInterval(tickClock, 1000);
+  const remembered = storedMarkMethod();
+  if (remembered) setMarkMethod(remembered);
   show("setup");
   setStep(0);
 
@@ -1415,12 +1978,15 @@ async function start() {
     const state = await fetchJSON("/api/state");
     applyStateToForm(state);
     applySourceLabel(state);
+    if (!state.error && state.input_path) loadedInputPath = state.input_path;
     const inputs = await fetchJSON("/api/inputs");
     fillInputList(inputs.inputs);
 
     if (state.has_frame) {
       try {
         lotPhoto = await loadLotPhoto();
+        workingPhoto = lotPhoto;
+        showingPreview = false;
         redrawSetup();
       } catch (error) {
         setupHelp.textContent = error.message;
@@ -1439,10 +2005,11 @@ async function start() {
     }
 
     pollTimer = setInterval(refreshLive, POLL_MS);
+    setPollRate();
   } catch (error) {
     setupHelp.textContent = error.message;
     setLiveStatus("offline", "Offline");
-    suggestion.textContent = `Connection failed. ${error.message}`;
+    setSuggestion(`Connection failed. ${error.message}`, "error");
   }
 }
 

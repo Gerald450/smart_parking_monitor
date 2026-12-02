@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Public+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css?v=14" />
+    <link rel="stylesheet" href="/styles.css?v=24" />
   </head>
   <body>
     <div class="page-glow" aria-hidden="true"></div>
@@ -18,10 +18,7 @@
     <header class="top-bar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">P</span>
-        <div class="brand-copy">
-          <p class="brand-name">Parkline</p>
-          <p class="brand-sub">Smart parking monitor</p>
-        </div>
+        <p class="brand-name">Parkline</p>
       </div>
 
       <div class="status-cluster">
@@ -33,100 +30,135 @@
 
     <main>
       <section id="setup-view" class="panel setup hidden" hidden>
-        <div class="setup-copy">
-          <p class="eyebrow">Lot setup</p>
-          <h1 id="setup-title">Mark each parking row</h1>
-          <p id="setup-help" class="lede">
-            Click the four painted corners of a parking row, then enter how many
-            spaces are in that row. Choose straight or angled so detect matches the paint.
-          </p>
-          <ol class="steps" id="setup-steps">
-            <li class="is-active">Rows</li>
-            <li>Edit</li>
-          </ol>
+        <div class="setup-rail">
+          <div class="setup-head">
+            <h1 id="setup-title">Draw stalls</h1>
+            <p id="setup-help" class="lede">Four corners. The stall count starts at 1.</p>
+            <ol class="steps" id="setup-steps">
+              <li class="is-active"><span>1</span> Stalls</li>
+              <li><span>2</span> Edit</li>
+            </ol>
+          </div>
 
-          <form id="input-form" class="input-panel">
-            <p class="eyebrow">Lot file</p>
-            <label class="field" for="input-list">Choose a file in data/</label>
-            <select id="input-list"></select>
-            <label class="field" for="input-path">Or paste a path</label>
-            <input
-              id="input-path"
-              type="text"
-              placeholder="data/parking_video.mp4"
-              autocomplete="off"
-            />
-            <label class="check" for="replay-toggle">
-              <input id="replay-toggle" type="checkbox" />
-              Loop the video
-            </label>
-            <fieldset class="layout-choice">
-              <legend class="field">Lot layout</legend>
-              <label class="choice">
-                <input type="radio" name="lot-layout" value="straight" checked />
-                <span>
-                  <strong>Straight</strong>
-                  Overhead camera, rectangular stalls
-                </span>
-              </label>
-              <label class="choice">
-                <input type="radio" name="lot-layout" value="angled" />
-                <span>
-                  <strong>Angled</strong>
-                  Side camera, parallelogram stalls
-                </span>
-              </label>
-            </fieldset>
-            <details class="advanced">
-              <summary>Detection settings</summary>
-              <div class="field-row">
-                <label class="field" for="stable-frames">
-                  Stable frames
-                  <input id="stable-frames" type="number" min="1" step="1" value="5" />
-                </label>
-                <label class="field" for="edge-threshold">
-                  Edge threshold
+          <div class="setup-scroll">
+            <form id="input-form" class="input-panel">
+              <div class="panel-block">
+                <p class="eyebrow">File</p>
+                <div
+                  id="input-list"
+                  class="file-list"
+                  role="listbox"
+                  aria-label="Files in data"
+                ></div>
+                <label class="field" for="input-path">
+                  Path
                   <input
-                    id="edge-threshold"
-                    type="number"
-                    min="0"
-                    max="1"
-                    step="0.01"
-                    value="0.08"
+                    id="input-path"
+                    type="text"
+                    placeholder="data/lot.mp4"
+                    autocomplete="off"
+                    spellcheck="false"
                   />
                 </label>
               </div>
-              <p class="input-note">
-                Raise the threshold if empty stalls look occupied. Increase
-                stable frames to reduce flicker.
-              </p>
-              <label class="field" for="groq-key">
-                Groq API key
-                <input
-                  id="groq-key"
-                  type="password"
-                  autocomplete="off"
-                  placeholder="gsk_..."
-                />
-              </label>
-              <p class="input-note">
-                Used only when you click AI detect. Get a key at console.groq.com.
-                It stays on this computer.
-              </p>
-            </details>
-            <button id="use-input-btn" class="solid" type="submit">Use this lot</button>
-            <p id="input-kind" class="input-note">No file selected. A camera is not required.</p>
-            <p id="input-error" class="input-error" role="alert"></p>
-          </form>
 
-          <div id="row-count-fields" class="row-counts"></div>
+              <div class="panel-block">
+                <div class="choice-line">
+                  <span class="choice-label" id="layout-label">Layout</span>
+                  <fieldset class="segmented" aria-labelledby="layout-label">
+                    <label class="seg" title="Overhead camera, rectangular stalls">
+                      <input type="radio" name="lot-layout" value="straight" checked />
+                      <span>Straight</span>
+                    </label>
+                    <label class="seg" title="Side camera, stalls follow the paint">
+                      <input type="radio" name="lot-layout" value="angled" />
+                      <span>Angled</span>
+                    </label>
+                  </fieldset>
+                </div>
+                <div class="choice-line">
+                  <span class="choice-label" id="mark-label">Mark</span>
+                  <fieldset class="segmented" aria-labelledby="mark-label">
+                    <label class="seg" title="Click four corners of each row">
+                      <input type="radio" name="mark-method" value="draw" checked />
+                      <span>Draw</span>
+                    </label>
+                    <label class="seg" title="Reload stalls saved for this file, or search the frame">
+                      <input type="radio" name="mark-method" value="auto" />
+                      <span>Auto</span>
+                    </label>
+                    <label class="seg" title="Send one frame to Groq">
+                      <input type="radio" name="mark-method" value="ai" />
+                      <span>AI</span>
+                    </label>
+                  </fieldset>
+                </div>
+                <label class="check" for="replay-toggle">
+                  <input id="replay-toggle" type="checkbox" />
+                  Loop
+                </label>
+              </div>
+
+              <details class="advanced">
+                <summary>Settings</summary>
+                <div class="field-row">
+                  <label class="field" for="stable-frames">
+                    Stable frames
+                    <input id="stable-frames" type="number" min="1" step="1" value="5" />
+                  </label>
+                  <label class="field" for="edge-threshold">
+                    Edge threshold
+                    <input
+                      id="edge-threshold"
+                      type="number"
+                      min="0"
+                      max="1"
+                      step="0.01"
+                      value="0.08"
+                    />
+                  </label>
+                </div>
+                <p class="input-note">
+                  Higher threshold: fewer false occupied stalls. More stable frames: less flicker.
+                </p>
+                <label class="field" for="groq-key">
+                  Groq API key
+                  <input
+                    id="groq-key"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="gsk_..."
+                  />
+                </label>
+                <p class="input-note">AI detect only. Stays on this computer.</p>
+              </details>
+            </form>
+
+            <div id="row-count-fields" class="row-counts"></div>
+            <p id="input-kind" class="input-note"></p>
+            <p id="input-error" class="input-error" role="alert"></p>
+          </div>
+
+          <div class="commit-row">
+            <button id="use-input-btn" class="solid" type="submit" form="input-form">
+              Use lot
+            </button>
+          </div>
         </div>
 
         <div class="lot-card">
           <div class="lot-stage" id="setup-stage">
             <canvas id="setup-canvas" aria-label="Parking lot setup canvas"></canvas>
-            <p id="draw-hint" class="draw-hint">Choose an image or video, then draw a row</p>
+            <div id="stage-empty" class="stage-empty">
+              <span class="stage-mark" aria-hidden="true">P</span>
+              <p class="stage-empty-title">Select a file</p>
+            </div>
+            <div id="preview-chip" class="preview-chip" hidden>
+              <p id="preview-title">No file selected</p>
+              <p id="preview-badge" class="pill waiting">Preview</p>
+            </div>
           </div>
+          <p id="draw-hint" class="draw-hint" aria-live="polite">Select a file</p>
           <div class="setup-actions">
             <div class="setup-actions-start">
               <label id="threshold-field" class="field threshold-field" hidden>
@@ -142,13 +174,13 @@
               </label>
               <button id="duplicate-btn" class="ghost" type="button" hidden>Duplicate</button>
               <button id="delete-btn" class="ghost" type="button" hidden>Delete</button>
-              <button id="undo-btn" class="ghost" type="button">Undo row</button>
+              <button id="undo-btn" class="ghost" type="button">Undo</button>
             </div>
             <div class="setup-actions-end">
-              <button id="auto-btn" class="ghost" type="button">Auto-detect</button>
-              <button id="ai-btn" class="ghost" type="button">AI detect</button>
+              <button id="auto-btn" class="ghost" type="button">Auto</button>
+              <button id="ai-btn" class="ghost" type="button">AI</button>
               <button id="back-btn" class="ghost" type="button">Back</button>
-              <button id="next-btn" class="solid" type="button">Generate spaces</button>
+              <button id="next-btn" class="solid" type="button">Generate</button>
             </div>
           </div>
         </div>
@@ -157,40 +189,28 @@
       <section id="live-view" class="live-layout hidden" hidden>
         <article class="lot-card live-lot">
           <div class="lot-heading">
-            <div>
-              <h2 id="lot-title">Parking lot</h2>
-              <p id="source-line">No input selected</p>
-            </div>
-            <p id="updated-at">No observation yet</p>
+            <h2 id="lot-title">Parking lot</h2>
+            <p id="source-line">No input selected</p>
+            <p id="updated-at"></p>
           </div>
           <div class="lot-stage" id="live-stage">
             <img id="lot-image" alt="Selected parking lot image" />
             <svg id="lot-overlay" viewBox="0 0 1100 720" role="img" aria-label="Parking space overlay"></svg>
           </div>
           <ul class="legend" aria-label="Stall colors">
-            <li><span class="swatch available"></span> Available</li>
-            <li><span class="swatch occupied"></span> Occupied</li>
-            <li><span class="swatch unknown"></span> Unknown</li>
-            <li><span class="swatch suggested"></span> Suggested</li>
+            <li><span class="swatch available"></span>Open</li>
+            <li><span class="swatch occupied"></span>Taken</li>
+            <li><span class="swatch unknown"></span>Unknown</li>
+            <li><span class="swatch suggested"></span>Park</li>
           </ul>
         </article>
 
         <aside class="board-card">
           <div class="meter">
-            <div class="totals">
-              <p class="stat">
-                <span id="available-count" class="stat-value available">—</span>
-                <span class="stat-label">Available</span>
-              </p>
-              <p class="stat">
-                <span id="occupied-count" class="stat-value occupied">—</span>
-                <span class="stat-label">Occupied</span>
-              </p>
-              <p class="stat">
-                <span id="unknown-count" class="stat-value unknown">—</span>
-                <span class="stat-label">Unknown</span>
-              </p>
-            </div>
+            <p class="hero-stat">
+              <span id="available-count" class="hero-value">—</span>
+              <span class="hero-label">open</span>
+            </p>
             <div class="ring-wrap">
               <svg class="ring" viewBox="0 0 96 96" aria-hidden="true">
                 <circle class="ring-track" cx="48" cy="48" r="40"></circle>
@@ -199,33 +219,73 @@
               <p id="open-percent" class="ring-label">—</p>
             </div>
           </div>
-          <p id="capacity-line" class="capacity-line">No spaces yet</p>
-          <p id="suggestion" class="suggestion">Choose an image or video to begin.</p>
+          <p class="secondary-counts">
+            <span><span id="occupied-count" class="count-taken">—</span> taken</span>
+            <span id="unknown-stat"><span id="unknown-count" class="count-unknown">—</span> unknown</span>
+            <span><span id="capacity-line">—</span> total</span>
+          </p>
+          <p id="suggestion" class="suggestion"></p>
 
           <div class="board-toolbar">
-            <p class="eyebrow">Space board</p>
             <div class="filters" role="tablist" aria-label="Filter spaces">
-              <button class="filter is-active" data-filter="all" type="button">All</button>
-              <button class="filter" data-filter="AVAILABLE" type="button">Available</button>
-              <button class="filter" data-filter="OCCUPIED" type="button">Occupied</button>
+              <button class="filter" data-filter="all" type="button">All</button>
+              <button class="filter is-active" data-filter="AVAILABLE" type="button">Open</button>
+              <button class="filter" data-filter="OCCUPIED" type="button">Taken</button>
               <button class="filter" data-filter="UNKNOWN" type="button">Unknown</button>
             </div>
           </div>
 
           <ul id="stall-board" class="stall-board" aria-live="polite"></ul>
 
+          <div id="developer-panel" class="developer-panel" hidden>
+            <p class="developer-title">Developer</p>
+            <p class="input-note">Monitoring stays on. A new threshold updates the stalls now.</p>
+            <div class="field-row">
+              <label class="field" for="live-threshold">
+                Edge threshold
+                <input id="live-threshold" type="number" min="0" max="1" step="0.01" value="0.08" />
+              </label>
+              <label class="field" for="live-stable">
+                Stable frames
+                <input id="live-stable" type="number" min="1" step="1" value="5" />
+              </label>
+            </div>
+            <label id="live-space-field" class="field" for="live-space-threshold" hidden>
+              Space <span id="live-space-id">—</span> threshold
+              <input
+                id="live-space-threshold"
+                type="number"
+                min="0"
+                max="1"
+                step="0.01"
+                placeholder="default"
+              />
+            </label>
+            <p id="live-space-score" class="input-note"></p>
+            <button id="boxes-btn" class="ghost" type="button" title="Adjust stall boxes">Boxes</button>
+          </div>
+
           <div class="live-actions">
-            <button id="stop-btn" class="ghost" type="button" hidden>Stop video</button>
-            <button id="change-input-btn" class="ghost" type="button">Change input</button>
-            <button id="edit-live-btn" class="ghost" type="button">Edit spaces</button>
-            <button id="auto-live-btn" class="ghost" type="button">Auto-detect</button>
-            <button id="ai-live-btn" class="ghost" type="button">AI detect</button>
-            <button id="reset-btn" class="ghost danger" type="button">Recalibrate</button>
+            <button id="stop-btn" class="ghost" type="button" hidden>Stop</button>
+            <button id="change-input-btn" class="ghost" type="button" title="Change the lot file">Input</button>
+            <button
+              id="edit-live-btn"
+              class="ghost"
+              type="button"
+              title="Tune thresholds while monitoring"
+              aria-pressed="false"
+            >
+              Edit
+            </button>
+            <button id="draw-live-btn" class="ghost" type="button" title="Mark rows by hand">Draw</button>
+            <button id="auto-live-btn" class="ghost" type="button" title="Find painted stalls">Auto</button>
+            <button id="ai-live-btn" class="ghost" type="button" title="Find stalls with Groq">AI</button>
+            <button id="reset-btn" class="ghost danger" type="button" title="Stop monitoring. Saved stalls for this file stay.">Reset</button>
           </div>
         </aside>
       </section>
     </main>
 
-    <script src="/app.js?v=14"></script>
+    <script src="/app.js?v=29"></script>
   </body>
 </html>
