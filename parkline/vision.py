@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 
 import cv2
+import numpy as np
 
 from parkline import config
 from parkline.spaces import quad_area, space_from_raw, split_rows_into_spaces
@@ -21,6 +22,13 @@ MISSING_KEY_MESSAGE = (
 )
 NO_STALLS_MESSAGE = (
     "AI detect did not find painted stalls. Draw the rows instead."
+)
+EXAMPLE_COUNT_MESSAGE = (
+    "Mark two neighboring stalls before AI detect on an angled lot."
+)
+EXAMPLE_SHAPE_MESSAGE = "Each example stall needs four corners on the photo."
+EXAMPLE_MISS_MESSAGE = (
+    "AI detect did not find more stalls from those two examples. Draw the rows instead."
 )
 
 STRAIGHT_USER_HINT = (
@@ -46,7 +54,9 @@ def has_api_key(explicit=None):
     return bool(resolve_api_key(explicit))
 
 
-def detect_spaces_with_ai(frame, api_key=None, requester=None, layout="straight"):
+def detect_spaces_with_ai(
+    frame, api_key=None, requester=None, layout="straight", examples=None
+):
     key = resolve_api_key(api_key)
     if not key:
         raise ValueError(MISSING_KEY_MESSAGE)
@@ -54,9 +64,27 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None, layout="straight"
         raise ValueError("Choose an image or video before detecting stalls.")
 
     layout = config.normalize_lot_layout(layout)
-    system_prompt, user_hint = _prompt_for_layout(layout)
-    jpeg, send_width, send_height, scale = _encode_frame(frame)
     orig_height, orig_width = frame.shape[:2]
+    example_quads = (
+        _parse_example_quads(examples, orig_width, orig_height)
+        if layout == "angled" and examples
+        else []
+    )
+    system_prompt, user_hint = _prompt_for_layout(layout, seeded=bool(example_quads))
+    resized, scale = _resize_frame(frame)
+    send_height, send_width = resized.shape[:2]
+    if example_quads:
+        send_quads = [_scale_quad_to_send(quad, scale) for quad in example_quads]
+        resized = _draw_example_stalls(resized, send_quads)
+        user_text = _example_user_text(send_width, send_height, send_quads)
+    else:
+        user_text = (
+            f"This parking-lot photo is {send_width}x{send_height} pixels. "
+            "Return a JSON object of the form "
+            '{"rows":[{"quad":[[x,y],[x,y],[x,y],[x,y]],"count":3}]}. '
+            + user_hint
+        )
+    jpeg = _jpeg_bytes(resized)
     body = {
         "model": os.environ.get("GROQ_MODEL", DEFAULT_MODEL),
         "temperature": 0,
@@ -67,15 +95,7 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None, layout="straight"
             {
                 "role": "user",
                 "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            f"This parking-lot photo is {send_width}x{send_height} pixels. "
-                            "Return a JSON object of the form "
-                            '{"rows":[{"quad":[[x,y],[x,y],[x,y],[x,y]],"count":3}]}. '
-                            + user_hint
-                        ),
-                    },
+                    {"type": "text", "text": user_text},
                     {
                         "type": "image_url",
                         "image_url": {
@@ -92,26 +112,103 @@ def detect_spaces_with_ai(frame, api_key=None, requester=None, layout="straight"
     raw = requester(key, body)
     payload = _scale_payload(_parse_model_payload(raw), scale, orig_width, orig_height)
     return spaces_from_model_payload(
-        payload, orig_width, orig_height, frame=frame, layout=layout
+        payload,
+        orig_width,
+        orig_height,
+        frame=frame,
+        layout=layout,
+        examples=example_quads or None,
     )
 
 
-def _prompt_for_layout(layout):
+def _prompt_for_layout(layout, seeded=False):
     if layout == "angled":
-        from parkline.vision_angled import SYSTEM_PROMPT
+        from parkline.vision_angled import SEEDED_SYSTEM_PROMPT, SYSTEM_PROMPT
 
-        return SYSTEM_PROMPT, ANGLED_USER_HINT
+        prompt = SEEDED_SYSTEM_PROMPT if seeded else SYSTEM_PROMPT
+        return prompt, ANGLED_USER_HINT
     from parkline.vision_straight import SYSTEM_PROMPT
 
     return SYSTEM_PROMPT, STRAIGHT_USER_HINT
 
 
-def spaces_from_model_payload(payload, width, height, frame=None, layout="straight"):
+def _parse_example_quads(examples, width, height):
+    if not isinstance(examples, list) or len(examples) != 2:
+        raise ValueError(EXAMPLE_COUNT_MESSAGE)
+    quads = []
+    for item in examples:
+        raw = item.get("quad") if isinstance(item, dict) else item
+        quad = _usable_quad(raw, width, height)
+        if quad is None:
+            raise ValueError(EXAMPLE_SHAPE_MESSAGE)
+        quads.append(quad)
+    return quads
+
+
+def _example_user_text(width, height, quads):
+    lines = [
+        f"This parking-lot photo is {width}x{height} pixels.",
+        "Return a JSON object of the form "
+        '{"stalls":[{"quad":[[x,y],[x,y],[x,y],[x,y]]}]}.',
+        "Two neighboring stalls are outlined on the photo and listed below. "
+        "Copy that parallelogram across every painted stall, including empty ones. "
+        "Match their slant, size, and spacing. "
+        "Return each stall as its own quad. Include the two examples.",
+    ]
+    for index, quad in enumerate(quads, start=1):
+        lines.append("Stall %s corners: %s." % (index, json.dumps(quad)))
+    return " ".join(lines)
+
+
+def _scale_quad_to_send(quad, scale):
+    if scale == 1.0:
+        return [[int(point[0]), int(point[1])] for point in quad]
+    return [
+        [int(round(point[0] * scale)), int(round(point[1] * scale))] for point in quad
+    ]
+
+
+def _draw_example_stalls(frame, quads):
+    annotated = frame.copy()
+    height, width = annotated.shape[:2]
+    thickness = max(2, int(round(max(width, height) / 180.0)))
+    overlay = annotated.copy()
+    for quad in quads:
+        contour = np.array(quad, dtype=np.int32).reshape((-1, 1, 2))
+        cv2.fillPoly(overlay, [contour], (40, 150, 255))
+    cv2.addWeighted(overlay, 0.35, annotated, 0.65, 0, annotated)
+    for index, quad in enumerate(quads, start=1):
+        contour = np.array(quad, dtype=np.int32).reshape((-1, 1, 2))
+        cv2.polylines(
+            annotated, [contour], True, (20, 110, 255), thickness, cv2.LINE_AA
+        )
+        origin = (
+            int(min(max(quad[0][0] + 4, 0), max(0, width - 12))),
+            int(min(max(quad[0][1] + 16, 16), max(16, height - 4))),
+        )
+        cv2.putText(
+            annotated,
+            str(index),
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            max(0.5, thickness / 3.0),
+            (255, 255, 255),
+            thickness,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
+def spaces_from_model_payload(
+    payload, width, height, frame=None, layout="straight", examples=None
+):
     layout = config.normalize_lot_layout(layout)
     if layout == "angled":
         from parkline.vision_angled import spaces_from_angled_payload
 
-        return spaces_from_angled_payload(payload, width, height, frame=frame)
+        return spaces_from_angled_payload(
+            payload, width, height, frame=frame, examples=examples
+        )
     from parkline.vision_straight import spaces_from_straight_payload
 
     return spaces_from_straight_payload(payload, width, height, frame=frame)
@@ -141,7 +238,7 @@ def _corrected_count(quad, count, typical=70.0):
     return count
 
 
-def _encode_frame(frame):
+def _resize_frame(frame):
     height, width = frame.shape[:2]
     scale = min(1.0, MAX_IMAGE_SIDE / float(max(width, height)))
     if scale < 1.0:
@@ -153,11 +250,20 @@ def _encode_frame(frame):
     else:
         resized = frame
         scale = 1.0
-    ok, buffer = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return resized, scale
+
+
+def _jpeg_bytes(frame):
+    ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     if not ok:
         raise ValueError("Could not encode the lot photo for AI detect.")
+    return buffer.tobytes()
+
+
+def _encode_frame(frame):
+    resized, scale = _resize_frame(frame)
     send_height, send_width = resized.shape[:2]
-    return buffer.tobytes(), send_width, send_height, scale
+    return _jpeg_bytes(resized), send_width, send_height, scale
 
 
 def _post_groq(api_key, body):

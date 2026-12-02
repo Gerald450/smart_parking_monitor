@@ -1,6 +1,6 @@
 from parkline.spaces import space_from_raw
 from parkline.vision import (
-    MAX_ROW_STALLS,
+    EXAMPLE_MISS_MESSAGE,
     NO_STALLS_MESSAGE,
     _coerce_payload,
     _corrected_count,
@@ -25,12 +25,31 @@ SYSTEM_PROMPT = (
     "Include empty painted stalls."
 )
 
+SEEDED_SYSTEM_PROMPT = (
+    SYSTEM_PROMPT
+    + " Two example stalls are already drawn on the photo. "
+    "Copy those parallelograms. Return one quad per stall, not a row."
+)
 
-def spaces_from_angled_payload(payload, width, height, frame=None):
+
+def spaces_from_angled_payload(payload, width, height, frame=None, examples=None):
     payload = _coerce_payload(payload)
     if not isinstance(payload, dict):
         raise ValueError(NO_STALLS_MESSAGE)
 
+    example_quads = [quad for quad in (examples or []) if quad]
+    row_spaces = _angled_row_spaces(payload, width, height)
+    if example_quads:
+        stall_spaces = _stalls_if_any(payload, width, height)
+        return _seed_examples(example_quads, stall_spaces or row_spaces)
+
+    cleaned = _renumber_spaces(row_spaces)
+    if cleaned:
+        return cleaned
+    return _stalls_from_payload(payload, width, height)
+
+
+def _angled_row_spaces(payload, width, height):
     spaces = []
     for item in payload.get("rows") or []:
         if not isinstance(item, dict):
@@ -46,14 +65,54 @@ def spaces_from_angled_payload(payload, width, height, frame=None):
             continue
         count = _corrected_count(quad, count)
         spaces.extend(_split_model_row(quad, count, width, height))
-
-    cleaned = _renumber_spaces(spaces)
-    if cleaned:
-        return cleaned
-    return _stalls_from_payload(payload, width, height)
+    return spaces
 
 
-def _stalls_from_payload(payload, width, height):
+def _seed_examples(example_quads, spaces):
+    kept = []
+    for space in spaces:
+        quad = space.get("quad") if isinstance(space, dict) else None
+        if isinstance(quad, list) and _near_example(quad, example_quads):
+            continue
+        kept.append(space)
+    seeded = [
+        {"id": index, "quad": quad}
+        for index, quad in enumerate(example_quads, start=1)
+    ]
+    cleaned = _renumber_spaces(seeded + kept)
+    if len(cleaned) <= len(example_quads):
+        raise ValueError(EXAMPLE_MISS_MESSAGE)
+    return cleaned
+
+
+def _near_example(quad, examples):
+    for example in examples:
+        if _aabb_iou(quad, example) >= 0.3:
+            return True
+    return False
+
+
+def _aabb_iou(first, second):
+    ax1 = min(point[0] for point in first)
+    ay1 = min(point[1] for point in first)
+    ax2 = max(point[0] for point in first)
+    ay2 = max(point[1] for point in first)
+    bx1 = min(point[0] for point in second)
+    by1 = min(point[1] for point in second)
+    bx2 = max(point[0] for point in second)
+    by2 = max(point[1] for point in second)
+    overlap_w = min(ax2, bx2) - max(ax1, bx1)
+    overlap_h = min(ay2, by2) - max(ay1, by1)
+    if overlap_w <= 0 or overlap_h <= 0:
+        return 0.0
+    intersection = overlap_w * overlap_h
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - intersection
+    if union <= 0:
+        return 0.0
+    return intersection / float(union)
+
+
+def _stalls_if_any(payload, width, height):
     spaces = []
     for index, item in enumerate(payload.get("stalls") or payload.get("spaces") or [], start=1):
         try:
@@ -65,6 +124,11 @@ def _stalls_from_payload(payload, width, height):
             spaces.append(space_from_raw(raw, index))
         except (TypeError, ValueError, KeyError):
             continue
+    return spaces
+
+
+def _stalls_from_payload(payload, width, height):
+    spaces = _stalls_if_any(payload, width, height)
     if len(spaces) < 1:
         raise ValueError(NO_STALLS_MESSAGE)
     return spaces

@@ -762,8 +762,12 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     config.save_settings(settings)
                 layout = persist_lot_layout(body.get("layout"))
                 height, width = frame.shape[:2]
+                examples = body.get("examples") if layout == "angled" else None
                 spaces = detect_spaces_with_ai(
-                    frame, api_key=explicit_key, layout=layout
+                    frame,
+                    api_key=explicit_key,
+                    layout=layout,
+                    examples=examples,
                 )
                 self._send_json(
                     {

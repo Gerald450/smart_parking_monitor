@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import tempfile
@@ -1064,6 +1065,91 @@ class VisionTests(unittest.TestCase):
         self.assertNotIn("axis-aligned rectangles, not parallelograms", prompt)
         self.assertEqual(spaces[0]["quad"][0], [10, 10])
         self.assertEqual(spaces[-1]["quad"][1], [70, 18])
+
+    def test_angled_examples_are_sent_as_stall_outlines(self):
+        captured = {}
+        examples = [
+            [[8, 8], [28, 10], [26, 30], [6, 28]],
+            [[28, 10], [48, 12], [46, 32], [26, 30]],
+        ]
+        shifted = [[9, 9], [29, 11], [27, 31], [7, 29]]
+        extra = [[70, 40], [96, 44], [92, 70], [66, 66]]
+
+        def fake_groq(_key, body):
+            captured["body"] = body
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"stalls": [{"quad": shifted}, {"quad": extra}]}
+                            )
+                        }
+                    }
+                ]
+            }
+
+        spaces = detect_spaces_with_ai(
+            flat_frame(160),
+            api_key="gsk_test",
+            requester=fake_groq,
+            layout="angled",
+            examples=examples,
+        )
+        user = captured["body"]["messages"][1]["content"][0]["text"]
+        self.assertIn("Stall 1 corners: %s" % json.dumps(examples[0]), user)
+        self.assertIn('"stalls"', user)
+        self.assertIn("parallelogram", captured["body"]["messages"][0]["content"].lower())
+        image_url = captured["body"]["messages"][1]["content"][1]["image_url"]["url"]
+        encoded = base64.b64decode(image_url.split(",", 1)[1])
+        drawn = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_COLOR)
+        self.assertGreater(int(drawn[:, :, 2].max()), 200)
+        self.assertEqual(len(spaces), 3)
+        self.assertEqual(spaces[0]["quad"], examples[0])
+        self.assertEqual(spaces[1]["quad"], examples[1])
+        self.assertEqual(spaces[2]["quad"][0], [70, 40])
+
+    def test_angled_examples_require_two_stalls_and_more_results(self):
+        def fake_groq(_key, body):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "stalls": [
+                                        {"quad": [[8, 8], [28, 10], [26, 30], [6, 28]]},
+                                        {"quad": [[28, 10], [48, 12], [46, 32], [26, 30]]},
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        examples = [
+            [[8, 8], [28, 10], [26, 30], [6, 28]],
+            [[28, 10], [48, 12], [46, 32], [26, 30]],
+        ]
+        with self.assertRaises(ValueError) as missing:
+            detect_spaces_with_ai(
+                flat_frame(160),
+                api_key="gsk_test",
+                requester=fake_groq,
+                layout="angled",
+                examples=[examples[0]],
+            )
+        self.assertIn("two neighboring", str(missing.exception))
+        with self.assertRaises(ValueError) as only_examples:
+            detect_spaces_with_ai(
+                flat_frame(160),
+                api_key="gsk_test",
+                requester=fake_groq,
+                layout="angled",
+                examples=examples,
+            )
+        self.assertIn("more stalls", str(only_examples.exception))
 
 
 class ServerTests(unittest.TestCase):
