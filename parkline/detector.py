@@ -1,5 +1,6 @@
 import math
 import os
+import threading
 import time
 from datetime import datetime
 
@@ -46,6 +47,14 @@ class StatusSmoother:
         self._streak.clear()
         self._stable.clear()
 
+    def seed(self, space_id, status):
+        self._streak[space_id] = (status, self.required)
+        self._stable[space_id] = status
+
+    def forget(self, space_id):
+        self._streak.pop(space_id, None)
+        self._stable.pop(space_id, None)
+
     def update(self, space_id, raw_status):
         previous, count = self._streak.get(space_id, (None, 0))
         count = count + 1 if previous == raw_status else 1
@@ -53,6 +62,104 @@ class StatusSmoother:
         if count >= self.required:
             self._stable[space_id] = raw_status
         return self._stable.get(space_id, UNKNOWN)
+
+
+_runtime_lock = threading.Lock()
+_live_stable_frames = None
+_latest_frame = None
+
+
+def clear_live_stable_frames():
+    global _live_stable_frames
+    with _runtime_lock:
+        _live_stable_frames = None
+
+
+def set_live_stable_frames(value):
+    global _live_stable_frames
+    with _runtime_lock:
+        _live_stable_frames = max(1, int(value))
+
+
+def live_stable_frames():
+    with _runtime_lock:
+        return _live_stable_frames
+
+
+def note_latest_frame(frame):
+    global _latest_frame
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return
+    with _runtime_lock:
+        _latest_frame = frame.copy()
+
+
+def copy_latest_frame():
+    with _runtime_lock:
+        if _latest_frame is None:
+            return None
+        return _latest_frame.copy()
+
+
+def clear_latest_frame():
+    global _latest_frame
+    with _runtime_lock:
+        _latest_frame = None
+
+
+def layout_key(document):
+    """Identity of stall geometry, ignoring thresholds."""
+
+    if not document:
+        return None
+    spaces = []
+    for space in document.get("spaces") or []:
+        quad = space.get("quad")
+        if isinstance(quad, (list, tuple)):
+            quad_key = tuple(tuple(point) for point in quad)
+        else:
+            quad_key = None
+        spaces.append(
+            (
+                space.get("id"),
+                space.get("x"),
+                space.get("y"),
+                space.get("w"),
+                space.get("h"),
+                quad_key,
+            )
+        )
+    return (
+        document.get("reference_width"),
+        document.get("reference_height"),
+        tuple(spaces),
+    )
+
+
+def seed_threshold_change(smoother, spaces):
+    """Show a threshold change immediately, then keep smoothing from there."""
+
+    for item in spaces:
+        status = item.get("status")
+        if status in (AVAILABLE, OCCUPIED):
+            smoother.seed(item["id"], status)
+        else:
+            smoother.forget(item["id"])
+
+
+def score_saved_document(frame, document, source_type, processing_state, replay):
+    note_latest_frame(frame)
+    return analyze_frame(
+        frame,
+        document["spaces"],
+        _document_threshold(document, None),
+        source_type,
+        processing_state,
+        replay,
+        document.get("reference_width"),
+        document.get("reference_height"),
+        smoother=None,
+    )
 
 
 def close_opencv_windows():
@@ -1022,6 +1129,7 @@ def analyze_still(
     if document is None or not document.get("spaces"):
         raise RuntimeError("No parking spaces saved. Mark the stalls first.")
 
+    note_latest_frame(frame)
     threshold = _document_threshold(document, default_threshold)
     display, status_data = analyze_frame(
         frame,
@@ -1071,6 +1179,7 @@ def run_detector(
     on_frame=None,
     on_state=None,
 ):
+    clear_live_stable_frames()
     path = input_path
     if not path:
         settings = config.load_settings()
@@ -1163,14 +1272,24 @@ def run_detector(
                 break
 
             reloaded = _reload_spaces(seen_signature, seen_revision)
+            threshold_only = False
             if reloaded is not None:
+                previous_document = document
                 document, seen_signature, seen_revision = reloaded
                 threshold = _saved_threshold(document, default_threshold)
-                smoother.reset()
+                if layout_key(document) == layout_key(previous_document):
+                    threshold_only = True
+                else:
+                    smoother.reset()
+
+            required_now = live_stable_frames()
+            if required_now is not None and required_now != smoother.required:
+                smoother.required = required_now
 
             just_rewound = False
             frames_read += 1
             last_frame = frame
+            note_latest_frame(frame)
             _display, status_data = analyze_frame(
                 frame,
                 document["spaces"],
@@ -1180,8 +1299,10 @@ def run_detector(
                 replay,
                 document.get("reference_width"),
                 document.get("reference_height"),
-                smoother=smoother,
+                smoother=None if threshold_only else smoother,
             )
+            if threshold_only:
+                seed_threshold_change(smoother, status_data["spaces"])
             last_document = status_data
 
             if reloaded is not None or frames_read == 1 or frames_read % publish_every == 0:

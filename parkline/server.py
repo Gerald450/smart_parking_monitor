@@ -14,9 +14,13 @@ from parkline.detector import (
     auto_detect_spaces,
     cache_reference_frame,
     close_opencv_windows,
+    copy_latest_frame,
     infer_reference_document,
     run_detector,
+    score_saved_document,
+    set_live_stable_frames,
 )
+from parkline.files import save_image_safely
 from parkline.inputs import (
     CAMERA_MESSAGE,
     CameraUnavailable,
@@ -439,6 +443,156 @@ def apply_input(
     return current_state()
 
 
+def _same_threshold(left, right):
+    if left is None or left == "":
+        return right is None or right == ""
+    if right is None or right == "":
+        return False
+    return round(float(left), 4) == round(float(right), 4)
+
+
+def _thresholds_changed(document, spaces, default_threshold):
+    if not _same_threshold(document.get("default_threshold"), default_threshold):
+        return True
+    previous = {
+        int(space["id"]): space.get("threshold") for space in document.get("spaces") or []
+    }
+    if len(previous) != len(spaces):
+        return True
+    for space in spaces:
+        if not _same_threshold(previous.get(int(space["id"])), space.get("threshold")):
+            return True
+    return False
+
+
+def _apply_space_threshold(spaces, space_id, space_threshold):
+    try:
+        target = int(space_id)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Choose a stall before setting its threshold.") from error
+
+    found = False
+    updated = []
+    for space in spaces:
+        copy = dict(space)
+        if int(copy["id"]) == target:
+            found = True
+            if space_threshold is None or space_threshold == "":
+                copy.pop("threshold", None)
+            else:
+                try:
+                    value = float(space_threshold)
+                except (TypeError, ValueError) as error:
+                    raise ValueError("Threshold must be between 0 and 1.") from error
+                if not 0 <= value <= 1:
+                    raise ValueError("Threshold must be between 0 and 1.")
+                copy["threshold"] = value
+        updated.append(copy)
+    if not found:
+        raise ValueError("That stall is not in the saved map.")
+    return updated
+
+
+def _load_current_frame():
+    if session.source_type == "image" and session.input_path:
+        try:
+            _kind, frame = validate_input(session.input_path)
+        except (CameraUnavailable, FileNotFoundError, ValueError):
+            frame = None
+        else:
+            if frame is not None and getattr(frame, "size", 0):
+                return frame
+
+    for path in (config.LIVE_PATH, config.FRAME_PATH):
+        if not os.path.exists(path):
+            continue
+        frame = cv2.imread(path)
+        if frame is not None and getattr(frame, "size", 0):
+            return frame
+    return None
+
+
+def _rescore_current(document):
+    frame = copy_latest_frame()
+    if frame is None:
+        frame = _load_current_frame()
+    if frame is None:
+        return None
+
+    kind = session.source_type or "image"
+    processing = session.processing_state or "snapshot"
+    if processing == "idle":
+        processing = "snapshot" if kind == "image" else "running"
+    _display, status_data = score_saved_document(
+        frame,
+        document,
+        kind,
+        processing,
+        bool(session.replay) and kind == "video",
+    )
+    if kind != "video":
+        save_image_safely(frame, config.LIVE_PATH)
+    publisher.publish(status_data)
+    publisher.wait_until_idle(2)
+    if publisher.last_error:
+        raise ValueError(publisher.last_error)
+    return status_data
+
+
+def apply_tune(
+    edge_threshold=None,
+    stable_frames=None,
+    space_id=None,
+    space_threshold=None,
+    update_space=False,
+):
+    """Update thresholds while the current monitor keeps running."""
+
+    document = load_space_document(config.SPACES_PATH)
+    if document is None or not document.get("spaces"):
+        raise ValueError("No saved stalls to tune yet.")
+
+    threshold, frames = _check_numbers(
+        session.edge_threshold if edge_threshold is None else edge_threshold,
+        session.stable_frames if stable_frames is None else stable_frames,
+    )
+    spaces = [dict(space) for space in document["spaces"]]
+    if update_space:
+        spaces = _apply_space_threshold(spaces, space_id, space_threshold)
+
+    reference_width = document.get("reference_width") or session.frame_width
+    reference_height = document.get("reference_height") or session.frame_height
+    if not reference_width or not reference_height:
+        raise ValueError("Save the stall map again before tuning the threshold.")
+
+    changed = _thresholds_changed(document, spaces, threshold)
+    saved = document
+    status = None
+    if changed:
+        saved = document_from_request(spaces, reference_width, reference_height, threshold)
+        save_space_document(saved, config.SPACES_PATH)
+        remember_stalls(session.input_path, saved)
+        status = _rescore_current(saved)
+
+    numbers_changed = not _same_threshold(session.edge_threshold, threshold) or int(
+        session.stable_frames
+    ) != int(frames)
+    if numbers_changed or changed:
+        settings = config.load_settings()
+        settings["edge_threshold"] = threshold
+        settings["stable_frames"] = frames
+        config.save_settings(settings)
+        session.update(edge_threshold=threshold, stable_frames=frames)
+        set_live_stable_frames(frames)
+
+    payload = current_state()
+    payload["spaces"] = saved["spaces"]
+    payload["default_threshold"] = saved.get("default_threshold")
+    if status is not None:
+        payload["status"] = status
+    return payload
+
+
 def restart_processing():
     kind = session.source_type
     path = session.input_path
@@ -800,6 +954,17 @@ class ParklineHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 self._send_json({"spaces": spaces, "count": len(spaces)})
+                return
+
+            if path == "/api/tune":
+                state = apply_tune(
+                    edge_threshold=body.get("edge_threshold", session.edge_threshold),
+                    stable_frames=body.get("stable_frames", session.stable_frames),
+                    space_id=body.get("space_id"),
+                    space_threshold=body.get("space_threshold"),
+                    update_space="space_id" in body,
+                )
+                self._send_json(state)
                 return
 
             if path == "/api/spaces":

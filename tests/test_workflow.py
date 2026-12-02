@@ -26,6 +26,8 @@ from parkline.detector import (
     analyze_still,
     auto_detect_spaces,
     classify_space,
+    clear_latest_frame,
+    clear_live_stable_frames,
     infer_reference_document,
     run_detector,
 )
@@ -87,8 +89,11 @@ class RuntimePatch:
             "stable_frames": server.session.stable_frames,
             "frame_width": server.session.frame_width,
             "frame_height": server.session.frame_height,
+            "loaded_input_path": server.session.loaded_input_path,
         }
         server.publisher = LatestPublisher(config.STATUS_PATH, retry_seconds=0.01)
+        clear_latest_frame()
+        clear_live_stable_frames()
         server.session.update(
             input_path=None,
             source_type=None,
@@ -97,12 +102,15 @@ class RuntimePatch:
             error=None,
             frame_width=None,
             frame_height=None,
+            loaded_input_path=None,
         )
         server.stop_event.clear()
         return self
 
     def __exit__(self, exc_type, exc, tb):
         server.stop_detector()
+        clear_latest_frame()
+        clear_live_stable_frames()
         server.publisher.close()
         server.publisher = self._publisher
         server.session.update(**self._session)
@@ -613,6 +621,48 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(status["available"], 0)
         self.assertEqual(status["unknown"], 1)
         self.assertEqual(status["processing_state"], "stopped")
+
+    def test_threshold_change_shows_immediately_without_resetting_geometry(self):
+        frame = checker_frame()
+        space = {"id": 1, "x": 20, "y": 20, "w": 40, "h": 40}
+        ratio = classify_space(frame, space, 0.5)["edge_ratio"]
+        self.assertGreater(ratio, 0)
+        self.assertLess(ratio, 1)
+        with RuntimePatch():
+            video_path = write_video(
+                os.path.join(config.DATA_DIR, "lot.avi"),
+                [frame.copy() for _ in range(6)],
+            )
+            save_test_spaces([space], 80, 80, threshold=1.0)
+            stop = threading.Event()
+
+            def watch(count):
+                if count == 3:
+                    save_test_spaces([space], 80, 80, threshold=0.0)
+                if count >= 4:
+                    stop.set()
+
+            result = run_detector(
+                input_path=video_path,
+                replay=False,
+                stop_event=stop,
+                stable_frames=3,
+                default_threshold=1.0,
+                update_every=1,
+                delay_ms=0,
+                publisher=server.publisher,
+                on_frame=watch,
+            )
+            server.publisher.wait_until_idle(2)
+            with open(config.STATUS_PATH, "r", encoding="utf-8") as file:
+                status = json.load(file)
+
+        self.assertEqual(result["frames"], 4)
+        self.assertEqual(result["state"], "stopped")
+        self.assertEqual(status["spaces"][0]["id"], 1)
+        self.assertEqual(status["spaces"][0]["status"], OCCUPIED)
+        self.assertEqual(status["occupied"], 1)
+        self.assertEqual(status["unknown"], 0)
 
     def test_failed_video_does_not_publish_available_spaces(self):
         with RuntimePatch():
@@ -1489,6 +1539,82 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(missing_status, 404)
             missing = json.loads(missing_body.decode("utf-8"))
             self.assertIn("not found", missing["error"].lower())
+
+    def test_tune_updates_occupancy_while_monitoring_stays_up(self):
+        with RuntimePatch():
+            image = checker_frame()
+            image_path = os.path.join(config.DATA_DIR, "lot.png")
+            self.assertTrue(cv2.imwrite(image_path, image))
+            space = {"id": 1, "x": 20, "y": 20, "w": 40, "h": 40}
+            save_test_spaces([space], 80, 80, threshold=1.0)
+            state = server.apply_input(image_path, edge_threshold=1.0, stable_frames=4)
+            self.assertEqual(state["processing_state"], "snapshot")
+
+            httpd = server.create_server("127.0.0.1", 0)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                tuned_status, tuned = request(
+                    port,
+                    "POST",
+                    "/api/tune",
+                    {"edge_threshold": 0.0, "stable_frames": 2},
+                )
+                override_status, override = request(
+                    port,
+                    "POST",
+                    "/api/tune",
+                    {
+                        "edge_threshold": 0.0,
+                        "stable_frames": 2,
+                        "space_id": 1,
+                        "space_threshold": 1,
+                    },
+                )
+                cleared_status, cleared = request(
+                    port,
+                    "POST",
+                    "/api/tune",
+                    {
+                        "edge_threshold": 0.0,
+                        "stable_frames": 2,
+                        "space_id": 1,
+                        "space_threshold": None,
+                    },
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            self.assertEqual(tuned_status, 200)
+            self.assertEqual(tuned["processing_state"], "snapshot")
+            self.assertFalse(tuned["detector_running"])
+            self.assertEqual(tuned["edge_threshold"], 0.0)
+            self.assertEqual(tuned["stable_frames"], 2)
+            self.assertEqual(tuned["status"]["spaces"][0]["status"], OCCUPIED)
+            self.assertEqual(override_status, 200)
+            self.assertEqual(override["status"]["spaces"][0]["status"], AVAILABLE)
+            self.assertEqual(cleared_status, 200)
+            self.assertEqual(cleared["status"]["spaces"][0]["status"], OCCUPIED)
+            self.assertEqual(cleared["processing_state"], "snapshot")
+            stored = load_space_document(config.SPACES_PATH)
+            self.assertNotIn("threshold", stored["spaces"][0])
+            self.assertEqual(stored["default_threshold"], 0.0)
+
+            video_path = write_video(
+                os.path.join(config.DATA_DIR, "lot.avi"),
+                [image.copy() for _ in range(40)],
+            )
+            server.apply_input(video_path, replay=True, edge_threshold=0.0, stable_frames=2)
+            save_test_spaces([space], 80, 80, threshold=0.0)
+            server.restart_processing()
+            self.assertTrue(server.detector_is_running())
+            held = server.apply_tune(edge_threshold=1.0, stable_frames=2)
+            self.assertTrue(server.detector_is_running())
+            self.assertEqual(held["processing_state"], "running")
+            self.assertEqual(held["status"]["spaces"][0]["status"], AVAILABLE)
+            server.stop_detector()
 
 
 def request(port, method, path, body):
