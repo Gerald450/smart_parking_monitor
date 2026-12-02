@@ -1302,11 +1302,12 @@ class ServerTests(unittest.TestCase):
             thread.start()
             try:
                 missing_status, missing = request(port, "POST", "/api/ai-detect", {})
-                captured = {}
+                captured = {"calls": []}
 
-                def fake_ai(frame, api_key=None, layout="straight"):
+                def fake_ai(frame, api_key=None, layout="straight", examples=None):
                     captured["layout"] = layout
                     captured["api_key"] = api_key
+                    captured["calls"].append(examples)
                     return [
                         {
                             "id": 1,
@@ -1328,6 +1329,20 @@ class ServerTests(unittest.TestCase):
                         "/api/ai-detect",
                         {"api_key": "gsk_test", "layout": "angled"},
                     )
+                    examples = [
+                        [[8, 8], [28, 8], [28, 24], [8, 24]],
+                        [[28, 8], [48, 8], [48, 24], [28, 24]],
+                    ]
+                    seed_status, _seed_payload = request(
+                        port,
+                        "POST",
+                        "/api/ai-detect",
+                        {
+                            "api_key": "gsk_test",
+                            "layout": "angled",
+                            "examples": examples,
+                        },
+                    )
             finally:
                 httpd.shutdown()
                 httpd.server_close()
@@ -1339,6 +1354,9 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(payload["has_ai_key"])
             self.assertEqual(payload["lot_layout"], "angled")
             self.assertEqual(captured["layout"], "angled")
+            self.assertIsNone(captured["calls"][0])
+            self.assertEqual(seed_status, 200)
+            self.assertEqual(captured["calls"][1], examples)
             self.assertEqual(config.load_settings()["groq_api_key"], "gsk_test")
             self.assertEqual(config.load_settings()["lot_layout"], "angled")
             server.shutdown(None)
