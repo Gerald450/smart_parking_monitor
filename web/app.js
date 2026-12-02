@@ -219,18 +219,55 @@ function rectToQuad(box) {
   ];
 }
 
+function turn(origin, end, point) {
+  return (end[0] - origin[0]) * (point[1] - origin[1]) - (end[1] - origin[1]) * (point[0] - origin[0]);
+}
+
+function edgesCross(start, end, otherStart, otherEnd) {
+  const first = turn(start, end, otherStart) * turn(start, end, otherEnd);
+  const second = turn(otherStart, otherEnd, start) * turn(otherStart, otherEnd, end);
+  return first < 0 && second < 0;
+}
+
+function quadCrosses(quad) {
+  return (
+    Array.isArray(quad) &&
+    quad.length === 4 &&
+    (edgesCross(quad[0], quad[1], quad[2], quad[3]) ||
+      edgesCross(quad[1], quad[2], quad[3], quad[0]))
+  );
+}
+
+function uncrossQuad(quad) {
+  if (!quadCrosses(quad)) return quad;
+  const centerX = quad.reduce((sum, point) => sum + Number(point[0]), 0) / 4;
+  const centerY = quad.reduce((sum, point) => sum + Number(point[1]), 0) / 4;
+  const ordered = quad
+    .map((point) => [Number(point[0]), Number(point[1])])
+    .sort(
+      (first, second) =>
+        Math.atan2(first[1] - centerY, first[0] - centerX) -
+        Math.atan2(second[1] - centerY, second[0] - centerX)
+    );
+  let start = 0;
+  ordered.forEach((point, index) => {
+    const best = ordered[start];
+    if (point[1] < best[1] || (point[1] === best[1] && point[0] < best[0])) start = index;
+  });
+  return ordered.slice(start).concat(ordered.slice(0, start));
+}
+
 function quadOf(space) {
   if (Array.isArray(space.quad) && space.quad.length === 4) {
-    return space.quad.map((point) => [Number(point[0]), Number(point[1])]);
+    return uncrossQuad(space.quad.map((point) => [Number(point[0]), Number(point[1])]));
   }
   return rectToQuad(rectOf(space));
 }
 
 function applyQuad(space, quad) {
-  const points = quad.map((point) => [
-    Math.round(point[0]),
-    Math.round(point[1]),
-  ]);
+  const points = uncrossQuad(
+    quad.map((point) => [Math.round(point[0]), Math.round(point[1])])
+  );
   const xs = points.map((point) => point[0]);
   const ys = points.map((point) => point[1]);
   const x = Math.min(...xs);
@@ -457,7 +494,7 @@ function redrawSetup() {
 
   if (step === 0) {
     rows.forEach((row, index) => {
-      const quad = row.quad || rectToQuad(row);
+      const quad = uncrossQuad(row.quad || rectToQuad(row));
       drawQuad(quad, "rgb(110, 176, 255)", `ROW ${index + 1}`);
     });
     pendingPoints.forEach((point, index) => {
@@ -597,7 +634,7 @@ function moveDraw(event) {
 }
 
 function finishPendingQuad() {
-  const quad = pendingPoints.map((point) => [point.x, point.y]);
+  const quad = uncrossQuad(pendingPoints.map((point) => [point.x, point.y]));
   pendingPoints = [];
   if (step === 0) {
     rows.push({ quad });
@@ -975,9 +1012,11 @@ function renderOverlay(status) {
     if (suggestedSpace) mark.push("is-suggested");
     if (selected) mark.push("is-selected");
 
-    const quad = Array.isArray(space.quad) && space.quad.length === 4
-      ? space.quad
-      : rectToQuad([space.x, space.y, space.w, space.h]);
+    const quad = uncrossQuad(
+      Array.isArray(space.quad) && space.quad.length === 4
+        ? space.quad
+        : rectToQuad([space.x, space.y, space.w, space.h])
+    );
     const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
     polygon.setAttribute("class", `stall-hit ${mark.join(" ")}`);
     polygon.setAttribute(

@@ -33,6 +33,8 @@ from parkline.publish import LatestPublisher
 from parkline.spaces import (
     ensure_reference_dimensions,
     load_space_document,
+    normalize_quad,
+    quad_crosses,
     save_space_document,
     scale_spaces,
     split_rows_into_spaces,
@@ -194,6 +196,22 @@ class SpaceTests(unittest.TestCase):
         self.assertLess(spaces[0]["x"], spaces[2]["x"])
         self.assertEqual(spaces[0]["quad"][0], [10, 10])
         self.assertEqual(spaces[2]["quad"][1], [100, 20])
+
+    def test_crossed_corners_become_a_normal_stall(self):
+        straight = [[10, 10], [100, 20], [90, 50], [0, 40]]
+        crossed = [[547, 489], [700, 367], [615, 370], [623, 491]]
+        self.assertFalse(quad_crosses(straight))
+        self.assertEqual(normalize_quad(straight), straight)
+        self.assertTrue(quad_crosses(crossed))
+        fixed = normalize_quad(crossed)
+        self.assertFalse(quad_crosses(fixed))
+        self.assertEqual(
+            sorted(tuple(point) for point in fixed),
+            sorted(tuple(point) for point in crossed),
+        )
+        spaces = split_rows_into_spaces([{"quad": crossed}], [1], 800, 600)
+        self.assertEqual(len(spaces), 1)
+        self.assertFalse(quad_crosses(spaces[0]["quad"]))
 
     def test_scale_scales_quad_points(self):
         space = {

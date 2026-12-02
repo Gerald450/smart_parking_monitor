@@ -53,6 +53,45 @@ def normalize_point(value, label="Corner"):
     return [_as_int(x, "x"), _as_int(y, "y")]
 
 
+def _turn(origin, end, point):
+    return (end[0] - origin[0]) * (point[1] - origin[1]) - (end[1] - origin[1]) * (
+        point[0] - origin[0]
+    )
+
+
+def _edges_cross(start, end, other_start, other_end):
+    first = _turn(start, end, other_start) * _turn(start, end, other_end)
+    second = _turn(other_start, other_end, start) * _turn(other_start, other_end, end)
+    return first < 0 and second < 0
+
+
+def quad_crosses(quad):
+    """True when the corner order draws an X instead of a stall."""
+
+    if not isinstance(quad, (list, tuple)) or len(quad) != 4:
+        return False
+    return _edges_cross(quad[0], quad[1], quad[2], quad[3]) or _edges_cross(
+        quad[1], quad[2], quad[3], quad[0]
+    )
+
+
+def uncross_quad(quad):
+    """Keep the same corners, connected around the stall instead of across it."""
+
+    if not quad_crosses(quad):
+        return quad
+
+    center_x = sum(point[0] for point in quad) / 4.0
+    center_y = sum(point[1] for point in quad) / 4.0
+    ordered = sorted(
+        quad,
+        key=lambda point: math.atan2(point[1] - center_y, point[0] - center_x),
+    )
+    start = min(range(4), key=lambda index: (ordered[index][1], ordered[index][0]))
+    ordered = ordered[start:] + ordered[:start]
+    return [list(point) for point in ordered]
+
+
 def normalize_quad(value):
     if isinstance(value, dict) and value.get("quad") is not None:
         value = value.get("quad")
@@ -60,7 +99,7 @@ def normalize_quad(value):
         raise ValueError("Each parallelogram needs four corners.")
     if value and not isinstance(value[0], (list, tuple, dict)):
         raise ValueError("Each parallelogram needs four corners.")
-    return [normalize_point(item) for item in value]
+    return uncross_quad([normalize_point(item) for item in value])
 
 
 def quad_from_rect(x, y, width, height):
