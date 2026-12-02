@@ -89,8 +89,8 @@ python app.py --host 127.0.0.1 --port 8765
 Click the four painted corners of one row, then enter how many stalls are in that row. Parkline splits the row into that many stalls, including rows that are skewed by the camera.
 
 - **Generate spaces** saves the stall map and starts scoring.
-- **Auto-detect** searches the frame for painted lines. A result is kept when it finds at least six stalls. Straight and angled lots use different paint rules.
-- **AI detect** sends the frame to Groq once and turns the returned rows into stall boxes. Occupancy still uses the local edge check.
+- **Auto-detect** reloads stalls already saved for this image or video. If none are saved, it searches the frame for painted lines and keeps a result of at least six stalls. Straight and angled lots use different paint rules. Drawing a row or clicking **Monitor** saves that file's stalls for the next visit.
+- **AI detect** sends the frame to Groq once and turns the result into stall boxes. On an angled lot, mark two neighboring stalls first so Groq can copy that shape.
 - **Undo row** removes the last row you drew.
 - On the edit step you can duplicate a stall, delete it, or set that stall's own edge threshold.
 
@@ -98,9 +98,11 @@ If auto-detect or AI detect cannot find stalls, draw the rows yourself.
 
 ### Live view
 
-The board shows available, occupied, and unknown counts, and it can filter to one of those. From the live view you can stop a video, change the input, edit the map, run auto-detect or AI detect again, or recalibrate.
+The board shows available, occupied, and unknown counts, and it can filter to one of those. From the live view you can stop a video, change the input, edit the map, run auto-detect or AI detect again, or reset.
 
-**Recalibrate** stops processing and deletes the saved stall map, the latest status, and the live frame. Settings such as the threshold and the Groq key stay put.
+**Change input** loads another image or video. A different file clears the active stall map, the latest status, and the live frame, then returns to setup. Stalls you drew or monitored for a file stay on disk. Choosing that file again and clicking **Auto-detect** reloads them. Choosing the same file without leaving it keeps the current stalls.
+
+**Reset** stops processing and clears the active stall map, the latest status, and the live frame. The stall file for this image or video stays on disk. It is only rewritten when you generate or monitor stalls again, and auto-detect still reloads it. Settings such as the threshold and the Groq key stay put.
 
 Stall colors:
 
@@ -127,7 +129,8 @@ All of these live under `runtime/` and are gitignored.
 
 | File | Contents |
 | --- | --- |
-| `video_spaces.json` | Stall boxes, per-stall thresholds, and the reference frame size |
+| `video_spaces.json` | Active stall boxes, per-stall thresholds, and the reference frame size |
+| `stall_memory/` | One saved stall map per image or video, reloaded by auto-detect |
 | `settings.json` | Last input, replay, edge threshold, stable frames, lot layout, and the Groq key when you save one |
 | `status.json` | Latest counts and the status of each stall |
 | `lot_frame.jpg` | Frame used to draw and detect stalls |
@@ -148,6 +151,8 @@ AI detect proposes stall boxes. The edge check above decides occupancy.
 
 The straight prompt asks for axis-aligned rows about one car tall. The angled prompt asks for parallelograms that follow the painted lines. On a straight lot, the returned rows are snapped toward painted lines in the photo before they are split into stalls.
 
+On an angled lot, AI detect waits until two neighboring stalls are marked. Parkline draws those outlines on the photo and sends the corner coordinates with it. Groq is asked to copy that parallelogram across the other painted stalls, including empty ones. Occupancy still uses the local edge check.
+
 ## Local API
 
 | Method | Path | Purpose |
@@ -161,7 +166,7 @@ The straight prompt asks for axis-aligned rows about one car tall. The angled pr
 | POST | `/api/autodetect` | Find stalls with OpenCV |
 | POST | `/api/ai-detect` | Find stalls with Groq |
 | POST | `/api/stop` | Stop the video worker |
-| POST | `/api/reset` | Clear the stall map, status, and live frame |
+| POST | `/api/reset` | Stop monitoring and clear the active map. The per-file stall file is kept |
 | GET | `/status.json` | Latest observation |
 | GET | `/lot_frame.jpg` | Reference frame |
 | GET | `/lot_live.jpg` | Latest frame |
