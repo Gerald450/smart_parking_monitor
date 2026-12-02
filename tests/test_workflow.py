@@ -1366,9 +1366,56 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(server.is_local_client("8.8.8.8"))
         self.assertFalse(server.is_local_client("192.168.1.20"))
 
+    def test_frame_preview_does_not_change_the_selected_input(self):
+        with RuntimePatch():
+            image_path = os.path.join(config.DATA_DIR, "preview.png")
+            self.assertTrue(cv2.imwrite(image_path, checker_frame()))
+            before = server.session.input_path
+            httpd = server.create_server("127.0.0.1", 0)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                from urllib.parse import quote
+
+                status, body, content_type = request_bytes(
+                    port,
+                    "GET",
+                    "/api/frame-preview?path=" + quote(image_path),
+                )
+                missing_status, missing_body, _missing_type = request_bytes(
+                    port,
+                    "GET",
+                    "/api/frame-preview?path=" + quote(image_path + ".missing"),
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            self.assertEqual(status, 200)
+            self.assertIn("image/jpeg", content_type)
+            self.assertEqual(body[:2], b"\xff\xd8")
+            decoded = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(decoded)
+            self.assertEqual(tuple(decoded.shape[:2]), (80, 80))
+            self.assertEqual(server.session.input_path, before)
+            self.assertFalse(os.path.exists(config.FRAME_PATH))
+            self.assertEqual(missing_status, 404)
+            missing = json.loads(missing_body.decode("utf-8"))
+            self.assertIn("not found", missing["error"].lower())
+
 
 def request(port, method, path, body):
     return request_raw(port, method, path, json.dumps(body).encode("utf-8"))
+
+
+def request_bytes(port, method, path):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return response.status, response.read(), response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(), error.headers.get("Content-Type", "")
 
 
 def request_raw(port, method, path, raw):

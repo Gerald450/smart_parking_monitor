@@ -4,7 +4,7 @@ import os
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 
@@ -79,6 +79,25 @@ def listed_inputs():
             }
         )
     return found
+
+
+def frame_preview_jpeg(path):
+    """JPEG of an image, or the first video frame, without changing the lot."""
+    if path is None or str(path).strip() == "":
+        raise ValueError("Choose an image or video file.")
+    if is_camera_request(path):
+        raise CameraUnavailable(CAMERA_MESSAGE)
+
+    resolved = resolve_input_path(path, config.PROJECT_ROOT)
+    _kind, frame = validate_input(resolved)
+    ok, buffer = cv2.imencode(
+        ".jpg",
+        frame,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 82],
+    )
+    if not ok:
+        raise ValueError("Could not encode a preview of that file.")
+    return buffer.tobytes()
 
 
 class Session:
@@ -605,6 +624,28 @@ class ParklineHandler(BaseHTTPRequestHandler):
 
         if path == "/api/inputs":
             self._send_json({"inputs": listed_inputs()})
+            return
+
+        if path == "/api/frame-preview":
+            if not self._local_client():
+                self._send_json(
+                    {"error": "Configuration is only available from this computer."},
+                    status=403,
+                )
+                return
+            selected = (parse_qs(urlparse(self.path).query).get("path") or [""])[0]
+            try:
+                jpeg = frame_preview_jpeg(selected)
+            except CameraUnavailable as error:
+                self._send_json({"error": str(error)}, status=400)
+                return
+            except FileNotFoundError as error:
+                self._send_json({"error": str(error)}, status=404)
+                return
+            except ValueError as error:
+                self._send_json({"error": str(error)}, status=400)
+                return
+            self._send(200, jpeg, "image/jpeg")
             return
 
         if path == "/api/spaces":
